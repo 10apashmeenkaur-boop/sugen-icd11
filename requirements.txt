@@ -1,0 +1,4 @@
+# Pinned runtime dependencies for the ICD-11 coder.
+# Phase 0 skeleton uses Python 3.12 standard library only to keep the image
+# minimal and avoid wheel issues. Future phases will add exact pinned versions
+# (e.g. pkg==x.y.z) as needed.
