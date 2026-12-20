@@ -44,6 +44,9 @@ ENV/
 out/
 *.bundle
 
+# Raw downloaded WHO API responses (fetched locally, not committed)
+data/raw_sources/who_api/
+
 # Editor / OS
 .DS_Store
 Thumbs.db
