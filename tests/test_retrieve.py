@@ -54,6 +54,40 @@ def test_search_relevant_examples():
     assert "1F23.10" in thrush_codes
 
 
+def test_search_matches_who_synonyms_not_in_title():
+    # "enteric fever" is an indexTerm on 1A07.Z ("Typhoid fever, unspecified")
+    enteric = [c for c, _, _ in search("enteric fever", k=10)]
+    assert "1A07.Z" in enteric
+
+    # "vulvovaginal thrush" is an indexTerm on 1F23.10 ("Vulvovaginal candidosis")
+    thrush = [c for c, _, _ in search("vulvovaginal thrush", k=5)]
+    assert "1F23.10" in thrush
+
+
+def test_search_respects_field_weights(tmp_path: Path):
+    import json as _json
+    mms_path = tmp_path / "mms.json"
+    mms_path.write_text(
+        _json.dumps([
+            {"code": "AA00", "title": "alpha parent", "chapter": "01", "leaf": False, "residual": False, "depth": 1, "uri": "u0"},
+            {"code": "AA00.0", "title": "other child", "chapter": "01", "leaf": True, "residual": False, "depth": 2, "uri": "u1"},
+            {"code": "AA00.1", "title": "alpha child", "chapter": "01", "leaf": True, "residual": False, "depth": 2, "uri": "u2"},
+        ]),
+        encoding="utf-8",
+    )
+    idx_path = tmp_path / "idx.jsonl"
+    idx_path.write_text(
+        "\n".join([
+            _json.dumps({"code": "AA00.0", "title": "other child", "parent_title": "alpha parent", "synonyms": []}),
+            _json.dumps({"code": "AA00.1", "title": "alpha child", "parent_title": "beta parent", "synonyms": []}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    # Weighting title higher than parent puts AA00.1 above AA00.0
+    res = search("alpha", k=2, mms_path=mms_path, index_path=idx_path, weights=(3.0, 1.0, 0.5), include_z_siblings=False)
+    assert [c for c, _, _ in res] == ["AA00.1", "AA00.0"]
+
+
 def test_search_includes_z_sibling_for_top_parents():
     results = search("Plasmodium falciparum malaria with cerebral complications", k=20)
     codes = [c for c, _, _ in results]

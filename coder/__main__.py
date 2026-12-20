@@ -44,8 +44,8 @@ def predict_codes(text: object, mms_path: Path, fallback_code: str) -> list[str]
 def run_coder(input_path: Path, output_path: Path, mms_path: Path) -> int:
     """Stream input JSONL and flush one prediction line per unique input id."""
     fallback_code = load_fallback_leaf_code(mms_path)
-    # Warm BM25 index once before processing notes.
-    get_index(mms_path)
+    # Warm enriched BM25 index once before processing notes.
+    get_index()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     written = 0

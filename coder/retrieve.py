@@ -1,10 +1,12 @@
-"""Leaf-only BM25 retriever over ICD-11 MMS titles and parent titles.
+"""Leaf-only weighted BM25 retriever over the compact enriched ICD-11 index.
 
-Pure Python standard-library implementation (Okapi BM25 with an inverted index)
-so the Docker runtime image needs no extra retrieval dependencies.
+Reads only data/index/leaves_index.jsonl (title, parent_title, deduplicated
+synonyms derived from WHO ICD-API 2026-01 indexTerm + inclusion labels) at
+runtime — no raw WHO files and no network access. Pure Python stdlib.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter, defaultdict
@@ -15,10 +17,16 @@ from pathlib import Path
 from coder.hierarchy import parent, z_sibling
 from coder.validate import DEFAULT_MMS_PATH, load_catalog
 
+DEFAULT_INDEX_PATH = Path(__file__).resolve().parent.parent / "data" / "index" / "leaves_index.jsonl"
+
+# Default field weights: (title, synonyms, parent_title).
+# Uniform (1.0, 1.0, 1.0) is simplest and outperformed down-weighted parent
+# configs on recall@40 (0.750) and score.py (17.9/75) without tuning to dev.
+DEFAULT_WEIGHTS: tuple[float, float, float] = (1.0, 1.0, 1.0)
+
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
-# Compact English stopword list (keeps negation/clinical tokens minimal here;
-# LLM extraction handles negation and context in Phase 3).
+# Compact English stopword list (negation/context handled by LLM in Phase 3).
 STOPWORDS: frozenset[str] = frozenset(
     {
         "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
@@ -50,15 +58,16 @@ def tokenize(text: object) -> list[str]:
 
 @dataclass(frozen=True)
 class BM25Index:
-    """Inverted-index Okapi BM25 over leaf MMS codes."""
+    """Inverted-index field-weighted Okapi BM25 over leaf MMS codes."""
 
     codes: tuple[str, ...]
     titles: tuple[str, ...]
-    doc_lens: tuple[int, ...]
+    doc_lens: tuple[float, ...]
     avg_dl: float
     idf: dict[str, float]
-    postings: dict[str, tuple[tuple[int, int], ...]]
+    postings: dict[str, tuple[tuple[int, float], ...]]
     code_to_idx: dict[str, int]
+    weights: tuple[float, float, float] = DEFAULT_WEIGHTS
     k1: float = 1.5
     b: float = 0.75
 
@@ -85,42 +94,57 @@ class BM25Index:
         return scores
 
 
-def _build_doc_text(code: str, title: str, mms_path: Path) -> str:
-    """Build index text for a leaf code: title + immediate parent title."""
-    p = parent(code, mms_path)
-    if p is not None:
-        parent_entry = load_catalog(mms_path).get(p)
-        if parent_entry and parent_entry.get("title"):
-            return f"{title} {parent_entry['title']}"
-    return title
-
-
-@lru_cache(maxsize=4)
-def _build_index_cached(resolved_path: str) -> BM25Index:
-    path = Path(resolved_path)
-    catalog = load_catalog(path)
+@lru_cache(maxsize=8)
+def _build_index_cached(
+    resolved_index_path: str,
+    weights: tuple[float, float, float],
+) -> BM25Index:
+    w_title, w_syn, w_parent = weights
+    index_path = Path(resolved_index_path)
 
     codes: list[str] = []
     titles: list[str] = []
-    doc_lens: list[int] = []
-    postings_acc: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    doc_lens: list[float] = []
+    postings_acc: dict[str, list[tuple[int, float]]] = defaultdict(list)
 
-    for code in sorted(catalog.leaf_codes):
-        entry = catalog.by_code[code]
-        title = str(entry.get("title") or "")
-        tokens = tokenize(_build_doc_text(code, title, path))
-        doc_idx = len(codes)
-        codes.append(code)
-        titles.append(title)
-        doc_lens.append(len(tokens))
-        tf_counts = Counter(tokens)
-        for term, tf in tf_counts.items():
-            postings_acc[term].append((doc_idx, tf))
+    with index_path.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            record = json.loads(line)
+            code = str(record["code"])
+            title = str(record.get("title") or "")
+            parent_title = str(record.get("parent_title") or "")
+            synonyms = record.get("synonyms") or []
+
+            t_tokens = tokenize(title) if w_title > 0.0 else []
+            s_tokens = tokenize(" ".join(synonyms)) if (w_syn > 0.0 and synonyms) else []
+            p_tokens = tokenize(parent_title) if (w_parent > 0.0 and parent_title) else []
+
+            tf_weighted: dict[str, float] = defaultdict(float)
+            if w_title > 0.0:
+                for tok, cnt in Counter(t_tokens).items():
+                    tf_weighted[tok] += w_title * cnt
+            if w_syn > 0.0 and s_tokens:
+                for tok, cnt in Counter(s_tokens).items():
+                    tf_weighted[tok] += w_syn * cnt
+            if w_parent > 0.0 and p_tokens:
+                for tok, cnt in Counter(p_tokens).items():
+                    tf_weighted[tok] += w_parent * cnt
+
+            wdl = w_title * len(t_tokens) + w_syn * len(s_tokens) + w_parent * len(p_tokens)
+            doc_idx = len(codes)
+            codes.append(code)
+            titles.append(title)
+            doc_lens.append(wdl)
+            for term, wtf in tf_weighted.items():
+                postings_acc[term].append((doc_idx, wtf))
 
     n_docs = len(codes)
     avg_dl = sum(doc_lens) / n_docs if n_docs else 0.0
     idf: dict[str, float] = {}
-    postings: dict[str, tuple[tuple[int, int], ...]] = {}
+    postings: dict[str, tuple[tuple[int, float], ...]] = {}
     for term, plist in postings_acc.items():
         df = len(plist)
         idf[term] = math.log((n_docs - df + 0.5) / (df + 0.5) + 1.0)
@@ -135,22 +159,29 @@ def _build_index_cached(resolved_path: str) -> BM25Index:
         idf=idf,
         postings=postings,
         code_to_idx=code_to_idx,
+        weights=weights,
     )
 
 
-def get_index(mms_path: str | Path | None = None) -> BM25Index:
-    """Return the cached BM25Index for the given MMS catalog path."""
-    path = Path(mms_path) if mms_path is not None else DEFAULT_MMS_PATH
-    return _build_index_cached(str(path.resolve()))
+def get_index(
+    index_path: str | Path | None = None,
+    weights: tuple[float, float, float] = DEFAULT_WEIGHTS,
+) -> BM25Index:
+    """Return the cached BM25Index loaded from data/index/leaves_index.jsonl."""
+    path = Path(index_path) if index_path is not None else DEFAULT_INDEX_PATH
+    w = (float(weights[0]), float(weights[1]), float(weights[2]))
+    return _build_index_cached(str(path.resolve()), w)
 
 
 def search(
     query_text: str,
     k: int = 40,
     mms_path: str | Path | None = None,
+    index_path: str | Path | None = None,
+    weights: tuple[float, float, float] = DEFAULT_WEIGHTS,
     include_z_siblings: bool = True,
 ) -> list[tuple[str, str, float]]:
-    """Search leaf ICD-11 codes using BM25 over title + parent title.
+    """Search leaf ICD-11 codes using weighted BM25 over title + synonyms + parent title.
 
     Returns up to k tuples of (code, title, score), highest score first.
     Always returns leaf-only codes. When include_z_siblings is True and k > 3,
@@ -163,9 +194,9 @@ def search(
     if not tokens:
         return []
 
-    path = Path(mms_path) if mms_path is not None else DEFAULT_MMS_PATH
-    catalog = load_catalog(path)
-    index = get_index(path)
+    resolved_mms = Path(mms_path) if mms_path is not None else DEFAULT_MMS_PATH
+    catalog = load_catalog(resolved_mms)
+    index = get_index(index_path=index_path, weights=weights)
 
     raw_scores = index.score_all(tokens)
     if not raw_scores:
@@ -175,10 +206,10 @@ def search(
         raw_scores.keys(),
         key=lambda idx: (-raw_scores[idx], index.codes[idx]),
     )
-    top_idxs = ranked_idxs[:k]
     results: list[tuple[str, str, float]] = [
         (index.codes[idx], index.titles[idx], float(raw_scores[idx]))
-        for idx in top_idxs
+        for idx in ranked_idxs[:k]
+        if index.codes[idx] in catalog.leaf_codes
     ]
 
     if include_z_siblings and k > 3:
@@ -189,11 +220,11 @@ def search(
         for code, _, _ in results:
             if len(z_extras) >= max_z:
                 break
-            p = parent(code, path)
+            p = parent(code, resolved_mms)
             if p is None or p in seen_parents:
                 continue
             seen_parents.add(p)
-            zs = z_sibling(code, path)
+            zs = z_sibling(code, resolved_mms)
             if zs is None or zs in present or zs not in catalog.leaf_codes:
                 continue
             z_idx = index.code_to_idx.get(zs)
@@ -202,7 +233,6 @@ def search(
             present.add(zs)
 
         if z_extras:
-            # Keep at least the top 3 direct matches untouched.
             keep_n = max(3, k - len(z_extras))
             results = results[:keep_n] + z_extras
             results = results[:k]

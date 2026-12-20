@@ -2,6 +2,7 @@
 
 Usage:
     python eval/recall.py --gold eval/dev_notes.jsonl --mms data/mms-2026-01.json
+    python eval/recall.py --weights 2,1.5,0.5
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from coder.retrieve import get_index, search  # noqa: E402
+from coder.retrieve import DEFAULT_INDEX_PATH, DEFAULT_WEIGHTS, get_index, search  # noqa: E402
 from coder.validate import DEFAULT_MMS_PATH, norm  # noqa: E402
 
 KS = (3, 10, 20, 40)
@@ -32,15 +33,26 @@ def load_jsonl(path: Path) -> list[dict]:
     return rows
 
 
+def parse_weights(raw: str) -> tuple[float, float, float]:
+    parts = [float(x.strip()) for x in raw.split(",")]
+    if len(parts) != 3:
+        raise SystemExit("--weights must have 3 comma-separated floats: title,synonyms,parent")
+    return (parts[0], parts[1], parts[2])
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gold", type=Path, default=REPO_ROOT / "eval" / "dev_notes.jsonl")
     ap.add_argument("--mms", type=Path, default=DEFAULT_MMS_PATH)
+    ap.add_argument("--index", type=Path, default=DEFAULT_INDEX_PATH)
+    ap.add_argument("--weights", type=str, default=",".join(str(x) for x in DEFAULT_WEIGHTS))
     ap.add_argument("--no-z-siblings", action="store_true", help="Disable z_sibling injection")
     args = ap.parse_args(argv)
 
+    weights = parse_weights(args.weights)
+
     t_build0 = time.perf_counter()
-    idx = get_index(args.mms)
+    idx = get_index(index_path=args.index, weights=weights)
     t_build = time.perf_counter() - t_build0
 
     rows = load_jsonl(args.gold)
@@ -57,6 +69,8 @@ def main(argv: list[str] | None = None) -> int:
             row.get("text", ""),
             k=max_k,
             mms_path=args.mms,
+            index_path=args.index,
+            weights=weights,
             include_z_siblings=not args.no_z_siblings,
         )
         codes = [c for c, _t, _s in results]
@@ -71,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     t_q = time.perf_counter() - t_q0
 
     n = len(rows)
-    print(f"index docs (leaves): {len(idx.codes)}  build time: {t_build:.2f}s  query time: {t_q:.2f}s ({t_q / n * 1000:.1f} ms/note)")
+    print(f"index: {args.index.name}  docs={len(idx.codes)}  weights={weights}  build={t_build:.2f}s  query={t_q:.2f}s ({t_q / n * 1000:.1f} ms/note)")
     print(f"notes: {n}  z_siblings: {not args.no_z_siblings}")
     print(f"top1: {top1}/{n} ({top1 / n:.3f})")
     for k in KS:

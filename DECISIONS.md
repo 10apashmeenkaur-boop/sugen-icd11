@@ -80,3 +80,16 @@ considered, evidence, and what to revisit.
 - **Options considered:** (a) Keep sequential `urllib.request` (`0.91 req/s`, ~4.9h for 15,912 leaves); (b) add `requests`/`httpx` third-party dependency; (c) pure-stdlib `http.client` keep-alive + `ThreadPoolExecutor` + adaptive throttling.
 - **Evidence:** Zero added dependencies. Tested on 200 new leaf codes (`--workers 4 --rate 6.0 --limit-pending 200`): `fetched=200 skipped=20 failed=0 elapsed=33.7s avg_rate=5.94 req/s` (~44 min remaining for 15,692 unsaved leaves, ~45 min for all 15,912; 6.5x faster than sequential).
 - **Revisit:** Re-evaluate `--rate` / `--workers` only if WHO returns 429s during the full run; keep raw JSON gitignored and build the committed compact index offline in Phase 2b-B-2.
+
+## D10 — Enriched WHO ICD-API leaf index and uniform BM25 weights (Phase 2b-B-2)
+- **Date/Time:** 2026-12-20T23:28+05:30
+- **Commit:** `feat(phase2b-B-2): build compact WHO-enriched index and update BM25 retriever`
+- **Decision:** Build `data/index/leaves_index.jsonl` (5.18 MB, 15,912 leaves, 82,102 deduped `indexTerm` synonyms, excluding `exclusion` and `definition` text) offline from `data/raw_sources/who_api/`. Update `coder/retrieve.py` to load only `data/index/leaves_index.jsonl` (plus `mms-2026-01.json` for leaf/`z_sibling` validation) with pure-stdlib field-weighted Okapi BM25, defaulting to uniform weights `(title=1.0, synonyms=1.0, parent_title=1.0)`.
+- **Options considered:** Compared four simple weightings on the 60 dev notes (full note text as query, `z_siblings=True`):
+  - Titles-only baseline (Phase 2b-A): top-1 `0.117`, r@3 `0.167`, r@10 `0.333`, r@20 `0.417`, r@40 `0.550`, `SCORE 10.0 / 75`.
+  - `(1.0, 1.0, 1.0)` (chosen): top-1 `0.200`, r@3 `0.317`, r@10 `0.550`, r@20 `0.617`, r@40 **`0.750`** (`0.733` w/o z), **`SCORE 17.9 / 75`**.
+  - `(2.0, 1.0, 0.5)`: top-1 `0.183`, r@3 `0.333`, r@10 `0.567`, r@20 `0.617`, r@40 `0.717`, `SCORE 17.5 / 75`.
+  - `(2.0, 1.5, 0.5)`: top-1 `0.167`, r@3 `0.300`, r@10 `0.583`, r@20 `0.617`, r@40 `0.683` (`0.717` w/o z), `SCORE 15.8 / 75`.
+  - `(3.0, 2.0, 0.5)`: top-1 `0.200`, r@3 `0.300`, r@10 `0.567`, r@20 `0.617`, r@40 `0.700`, `SCORE 17.5 / 75`.
+- **Evidence:** Adding WHO synonyms lifted recall@40 from `0.550` to **`0.750`** (+20.0 pp) and `SCORE` from `10.0/75` to **`17.9/75`** (+7.9 pts), while cutting index load time from `4.12s` to `0.35s`. Down-weighting `parent_title` hurt recall@40 because short/unspecified leaf titles rely on parent nouns; uniform `(1.0, 1.0, 1.0)` is simplest, avoids tuning to 60 dev notes, and gives the best recall@40 and score. With enriched synonyms, `z_siblings=True` also improved recall@40 (`45/60` vs `44/60`).
+- **Revisit:** Re-test field weights and synonym deduplication/length normalization in Phase 5 after Phase 3's extractor replaces noisy full-note queries with concise clinical diagnoses. Note: `0` additional `inclusion` strings were added beyond `indexTerm` across all 15,912 leaves.
