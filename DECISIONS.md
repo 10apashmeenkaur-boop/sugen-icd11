@@ -61,3 +61,14 @@ considered, evidence, and what to revisit.
 - **Options considered:** (a) Put `pytest` in `requirements.txt`; (b) split dev/test dependencies into `requirements-dev.txt`.
 - **Evidence:** `pytest` is not needed to run `python -m coder` inside the grading container; keeping it out keeps the Docker build smaller and faster and satisfies the minimal-runtime-dependency rule. `pytest 9.2.0` declares `Requires-Python: >=3.10`.
 - **Revisit:** Add any future test-only tooling (e.g., mocks, linters) to `requirements-dev.txt` with exact pins.
+
+## D08 — Pure-stdlib BM25 leaf-only titles baseline (Phase 2b-A)
+- **Date/Time:** 2026-12-20T17:10+05:30
+- **Commit:** `feat(phase2b-A): add stdlib BM25 leaf retriever, recall eval, and tests`
+- **Decision:** Implement Okapi BM25 (`k1=1.5`, `b=0.75`, inverted index) in pure Python stdlib over all 15,912 MMS leaf codes using `title + parent title`, inject up to `min(8, k // 4)` unique `z_sibling` codes for top parents when `k > 3` (leaving ranks 1–3 untouched), and use top-3 as the no-key fallback in `coder/__main__.py`.
+- **Options considered:** (a) `rank-bm25` third-party dependency; (b) pure-stdlib inverted-index Okapi BM25; (c) always keep pure BM25 order vs. inject `z_sibling`s for top parents.
+- **Evidence:** Zero added runtime dependencies (Docker image remains stdlib-only and Python 3.12/3.14 clean). On the 60 dev notes (`eval/recall.py`, full note text as query, 4.12s index build, 8.5 ms/note):
+  - `z_siblings=True`: top-1 `7/60 (0.117)`, recall@3 `10/60 (0.167)`, recall@10 `20/60 (0.333)`, recall@20 `25/60 (0.417)`, recall@40 `33/60 (0.550)` (`ambient_transcript` r@40=`0.800`, `typed_consult` r@40=`0.517`, `short_consult` r@40=`0.375`).
+  - `z_siblings=False`: identical through recall@20, recall@40 `34/60 (0.567)` (`typed_consult` `0.552`) — injecting up to 8 `z_sibling`s displaced 1 gold code from ranks 33–40.
+  - `eval/score.py`: `notes 60  missing predictions 0  invalid codes 0  duplicate ids 0` → **`SCORE 10.0 / 75`** (up from `0.0 / 75`).
+- **Revisit:** (1) Titles-only misses synonyms/abbreviations heavily, especially on `short_consult` (`r@40=0.375`) — address in Phase 2b-B via WHO ICD-API `2026-01` `indexTerm`/`inclusion`/`definition` enrichment and dense embeddings. (2) Keep `z_sibling` injection conservative (or append beyond 40 / let the Phase 3 selector see both) once recall@40 is stronger. (3) Passing the already-loaded `catalog` into `parent()`/`z_sibling()` will cut `z_sibling` overhead from `8.5 ms/note` to `~1.5 ms/note`.
