@@ -93,3 +93,11 @@ considered, evidence, and what to revisit.
   - `(3.0, 2.0, 0.5)`: top-1 `0.200`, r@3 `0.300`, r@10 `0.567`, r@20 `0.617`, r@40 `0.700`, `SCORE 17.5 / 75`.
 - **Evidence:** Adding WHO synonyms lifted recall@40 from `0.550` to **`0.750`** (+20.0 pp) and `SCORE` from `10.0/75` to **`17.9/75`** (+7.9 pts), while cutting index load time from `4.12s` to `0.35s`. Down-weighting `parent_title` hurt recall@40 because short/unspecified leaf titles rely on parent nouns; uniform `(1.0, 1.0, 1.0)` is simplest, avoids tuning to 60 dev notes, and gives the best recall@40 and score. With enriched synonyms, `z_siblings=True` also improved recall@40 (`45/60` vs `44/60`).
 - **Revisit:** Re-test field weights and synonym deduplication/length normalization in Phase 5 after Phase 3's extractor replaces noisy full-note queries with concise clinical diagnoses. Note: `0` additional `inclusion` strings were added beyond `indexTerm` across all 15,912 leaves.
+
+## D11 — Add `.dockerignore` and narrow `Dockerfile` `COPY` paths
+- **Date/Time:** 2026-12-20T23:31+05:30
+- **Commit:** `chore: add .dockerignore and copy only runtime files in Dockerfile`
+- **Decision:** Add `.dockerignore` excluding `data/raw_sources/who_api/`, `data/raw_sources/`, `.env`, `out/`, `in/`, `.git`, `__pycache__`, `.pytest_cache`, and dev/eval directories; replace `COPY data/ ./data/` in `Dockerfile` with explicit copies of `data/mms-2026-01.json` and `data/index/`.
+- **Options considered:** (a) Keep `COPY data/ ./data/`; (b) add `.dockerignore` and copy only `coder/`, `data/mms-2026-01.json`, and `data/index/`.
+- **Evidence:** Raw WHO JSON files (`15,912` files) and `.env` secrets live locally under the repo tree and must never leak into the Docker build context or image.
+- **Revisit:** Confirm final image contents and size once Docker Desktop is running (Phase 6/7).

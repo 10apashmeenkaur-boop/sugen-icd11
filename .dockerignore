@@ -1,0 +1,28 @@
+# Secrets and local environment
+.env
+.env.*
+
+# Raw WHO downloads (not needed at runtime)
+data/raw_sources/who_api/
+data/raw_sources/
+
+# Runtime I/O and git metadata
+out/
+in/
+.git
+.gitignore
+.gitattributes
+*.bundle
+
+# Python caches and tests
+__pycache__
+**/__pycache__
+*.py[cod]
+.pytest_cache
+**/.pytest_cache
+.mypy_cache
+.ruff_cache
+tests/
+eval/
+scripts/
+docs/

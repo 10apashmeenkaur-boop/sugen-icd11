@@ -9,6 +9,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY coder/ ./coder/
-COPY data/ ./data/
+COPY data/mms-2026-01.json ./data/mms-2026-01.json
+COPY data/index/ ./data/index/
 
 ENTRYPOINT ["python", "-m", "coder"]
