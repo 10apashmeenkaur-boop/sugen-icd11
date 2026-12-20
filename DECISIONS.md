@@ -45,3 +45,19 @@ considered, evidence, and what to revisit.
 - **Options considered:** (a) Hardcode a single leaf code string; (b) resolve a real leaf code from `data/mms-2026-01.json` at startup; (c) batch writes at the end.
 - **Evidence:** The hard constraints require every output code to be a valid MMS leaf stem and every line flushed immediately so mid-run termination preserves partial output. Resolving from `mms-2026-01.json` verifies the data-loading path inside the container from day one.
 - **Revisit:** Replace dummy code selection with `coder/validate.py` + hierarchy module (Phase 1) and retrieval baseline (Phase 2).
+
+## D06 — `z_sibling()` handles depth-2 `.Z` and depth-3 `Z` unspecified siblings and excludes self
+- **Date/Time:** 2026-12-20T16:43+05:30
+- **Commit:** `feat(phase1): add MMS validation, hierarchy helpers, and tests`
+- **Decision:** Compute `z_sibling(code)` using `f"{parent}Z"` when `parent` contains a dot (depth-3) and `f"{parent}.Z"` otherwise (depth-2), returning `None` if `code` itself is that unspecified code.
+- **Options considered:** (a) Check only `f"{parent}.Z"`; (b) handle both `.Z` and depth-3 `...Z`, returning self when already unspecified; (c) handle both `.Z` and depth-3 `...Z`, excluding self.
+- **Evidence:** In `mms-2026-01.json`, all 2,822 `Z`-ending codes are leaves, residuals, and have URIs ending in `/unspecified`; 877 of them are depth-3 codes without a dot before `Z` (including 3 dev gold codes: `FA25.2Z`, `BC81.3Z`, `5A00.2Z`), and no parent has more than one `Z` child. Option (a) would miss all depth-3 unspecified siblings; option (c) matches the standard tree definition of `siblings()` (excluding self).
+- **Revisit:** In Phase 3 (selector slot 2–3 / post-processing), decide explicitly whether to also check depth-1 block residuals (e.g. `1F4Z`) when a depth-2 parent has no `Z` sibling.
+
+## D07 — Keep `pytest` in `requirements-dev.txt`, outside the Docker image
+- **Date/Time:** 2026-12-20T16:43+05:30
+- **Commit:** `feat(phase1): add MMS validation, hierarchy helpers, and tests`
+- **Decision:** Pin `pytest==9.2.0` in `requirements-dev.txt` while keeping runtime `requirements.txt` unchanged.
+- **Options considered:** (a) Put `pytest` in `requirements.txt`; (b) split dev/test dependencies into `requirements-dev.txt`.
+- **Evidence:** `pytest` is not needed to run `python -m coder` inside the grading container; keeping it out keeps the Docker build smaller and faster and satisfies the minimal-runtime-dependency rule. `pytest 9.2.0` declares `Requires-Python: >=3.10`.
+- **Revisit:** Add any future test-only tooling (e.g., mocks, linters) to `requirements-dev.txt` with exact pins.

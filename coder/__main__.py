@@ -1,4 +1,4 @@
-"""Phase 0 dummy coder entrypoint.
+"""Phase 0/1 dummy coder entrypoint.
 
 Usage:
     python -m coder <input_jsonl> <output_jsonl>
@@ -11,35 +11,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 from pathlib import Path
 
-_STEM_SPLIT = re.compile(r"[&/]")
-_DEFAULT_MMS_PATH = Path(__file__).resolve().parent.parent / "data" / "mms-2026-01.json"
-
-
-def _norm(code: object) -> str | None:
-    if not isinstance(code, str):
-        return None
-    stem = _STEM_SPLIT.split(code.strip())[0].strip().upper()
-    return stem or None
+from coder.validate import DEFAULT_MMS_PATH, load_catalog
 
 
 def load_first_leaf_code(mms_path: Path) -> str:
     """Return a deterministic valid leaf stem code from the MMS catalog."""
-    with mms_path.open("r", encoding="utf-8") as fh:
-        entries = json.load(fh)
-    leaves = sorted(
-        code
-        for entry in entries
-        if entry.get("leaf") is True
-        for code in (_norm(entry.get("code")),)
-        if code is not None
-    )
-    if not leaves:
+    catalog = load_catalog(mms_path)
+    if not catalog.leaf_codes:
         raise ValueError(f"No leaf codes found in {mms_path}")
-    return leaves[0]
+    return sorted(catalog.leaf_codes)[0]
 
 
 def run_dummy(input_path: Path, output_path: Path, mms_path: Path) -> int:
@@ -72,13 +55,13 @@ def run_dummy(input_path: Path, output_path: Path, mms_path: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="ICD-11 MMS coder (Phase 0 dummy)")
+    parser = argparse.ArgumentParser(description="ICD-11 MMS coder (dummy baseline)")
     parser.add_argument("input_path", type=Path, help="Input JSONL with {id, text}")
     parser.add_argument("output_path", type=Path, help="Output JSONL with {id, codes}")
     parser.add_argument(
         "--mms",
         type=Path,
-        default=Path(os.environ.get("MMS_PATH", str(_DEFAULT_MMS_PATH))),
+        default=Path(os.environ.get("MMS_PATH", str(DEFAULT_MMS_PATH))),
         help="Path to mms-2026-01.json",
     )
     args = parser.parse_args(argv)

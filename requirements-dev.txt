@@ -1,0 +1,2 @@
+# Development and test-only dependencies (not installed in Docker runtime image).
+pytest==9.2.0
