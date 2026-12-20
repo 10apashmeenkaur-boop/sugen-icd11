@@ -1,7 +1,7 @@
 """ICD-11 MMS coder entrypoint (two-call LLM pipeline with retrieval fallback).
 
 Usage:
-    python -m coder <input_jsonl> <output_jsonl>
+    python -m coder <input_jsonl> <output_jsonl> [--limit N] [--debug-dir DIR]
 
 Reads {"id", "text"} JSONL lines and immediately writes up to 3 valid ICD-11
 MMS leaf codes per unique input id, flushing after every completed line.
@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -28,10 +29,57 @@ from coder.budget import (
     TimeLimitExceededError,
 )
 from coder.extract import build_retrieval_query, extract_diagnosis
-from coder.llm import LLMClient, build_default_client
+from coder.llm import LLMClient, LLMResponse, build_default_client
 from coder.retrieve import DEFAULT_INDEX_PATH, get_index, search
 from coder.select import select_codes
 from coder.validate import DEFAULT_MMS_PATH, MMSCatalog, load_catalog, norm
+
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class _NoteCountingClient:
+    """Per-note proxy wrapping an LLMClient to record exact note token/cost totals."""
+
+    def __init__(self, inner: LLMClient) -> None:
+        self._inner = inner
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.cost_usd = 0.0
+        self.calls = 0
+
+    def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        role: str = "extract",
+        max_tokens: int = 300,
+        json_mode: bool = True,
+    ) -> LLMResponse:
+        resp = self._inner.complete(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            role=role,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+        )
+        self.input_tokens += resp.input_tokens
+        self.output_tokens += resp.output_tokens
+        self.cost_usd += resp.cost_usd
+        self.calls += 1
+        return resp
+
+
+def _safe_debug_filename(note_id: object) -> str:
+    cleaned = _SAFE_ID_RE.sub("_", str(note_id)).strip("._") or "note"
+    return f"{cleaned[:80]}.json"
+
+
+def _write_debug_record(debug_dir: Path, payload: dict[str, Any]) -> None:
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    out_path = debug_dir / _safe_debug_filename(payload["id"])
+    tmp_path = out_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+    tmp_path.replace(out_path)
 
 
 def load_fallback_leaf_code(mms_path: Path) -> str:
@@ -94,29 +142,56 @@ def _safe_search(
         return []
 
 
-def code_note(
+def _code_note_with_debug(
+    note_id: object,
     text: object,
     mms_path: Path,
     index_path: Path,
     fallback_code: str,
     client: LLMClient | None = None,
     budget: BudgetTracker | None = None,
-) -> list[str]:
-    """Code a single note via extract -> retrieve(40) -> select, with full fallback."""
+) -> tuple[list[str], dict[str, Any]]:
     catalog = load_catalog(mms_path)
     raw_note = text if isinstance(text, str) else ""
     if not raw_note.strip():
-        return [fallback_code]
+        final_codes = [fallback_code]
+        return final_codes, {
+            "id": note_id,
+            "extracted": None,
+            "retrieval_query": "",
+            "candidates": [],
+            "selected_raw": None,
+            "final_codes": final_codes,
+            "used_fallback": True,
+            "calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+        }
 
     # Retrieval-only path when no LLM client or budget/time guard already tripped.
     if client is None or (budget is not None and not budget.check_can_call()[0]):
         hits = _safe_search(raw_note, k=3, mms_path=mms_path, index_path=index_path)
-        return finalize_codes(None, hits, catalog, fallback_code)
+        final_codes = finalize_codes(None, hits, catalog, fallback_code)
+        return final_codes, {
+            "id": note_id,
+            "extracted": None,
+            "retrieval_query": raw_note,
+            "candidates": [{"code": c, "title": t, "score": s} for c, t, s in hits],
+            "selected_raw": None,
+            "final_codes": final_codes,
+            "used_fallback": True,
+            "calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+        }
 
+    meter = _NoteCountingClient(client)
     extracted: dict[str, Any] | None = None
     guarded = False
     try:
-        extracted = extract_diagnosis(raw_note, client)
+        extracted = extract_diagnosis(raw_note, meter)
     except (BudgetExceededError, TimeLimitExceededError):
         guarded = True
 
@@ -136,21 +211,58 @@ def code_note(
                 note_text=raw_note,
                 extracted=extracted,
                 candidates=candidates,
-                client=client,
+                client=meter,
                 mms_path=mms_path,
                 index_path=index_path,
             )
         except (BudgetExceededError, TimeLimitExceededError):
             selected = None
 
-    return finalize_codes(selected, candidates, catalog, fallback_code)
+    final_codes = finalize_codes(selected, candidates, catalog, fallback_code)
+    debug_info = {
+        "id": note_id,
+        "extracted": extracted,
+        "retrieval_query": query,
+        "candidates": [{"code": c, "title": t, "score": s} for c, t, s in candidates],
+        "selected_raw": selected,
+        "final_codes": final_codes,
+        "used_fallback": selected is None,
+        "calls": meter.calls,
+        "input_tokens": meter.input_tokens,
+        "output_tokens": meter.output_tokens,
+        "cost_usd": meter.cost_usd,
+    }
+    return final_codes, debug_info
 
 
-def _read_unique_records(input_path: Path) -> list[tuple[Any, Any]]:
+def code_note(
+    text: object,
+    mms_path: Path,
+    index_path: Path,
+    fallback_code: str,
+    client: LLMClient | None = None,
+    budget: BudgetTracker | None = None,
+) -> list[str]:
+    """Code a single note via extract -> retrieve(40) -> select, with full fallback."""
+    codes, _debug = _code_note_with_debug(
+        note_id="",
+        text=text,
+        mms_path=mms_path,
+        index_path=index_path,
+        fallback_code=fallback_code,
+        client=client,
+        budget=budget,
+    )
+    return codes
+
+
+def _read_unique_records(input_path: Path, limit: int | None = None) -> list[tuple[Any, Any]]:
     records: list[tuple[Any, Any]] = []
     seen_ids: set[str] = set()
     with input_path.open("r", encoding="utf-8", errors="replace") as in_fh:
         for line_no, raw_line in enumerate(in_fh, 1):
+            if limit is not None and len(records) >= limit:
+                break
             line = raw_line.strip()
             if not line:
                 continue
@@ -184,6 +296,8 @@ def run_coder(
     budget: BudgetTracker | None = None,
     concurrency: int | None = None,
     use_env_client: bool = False,
+    limit: int | None = None,
+    debug_dir: Path | None = None,
 ) -> int:
     """Stream predictions for every unique input id, flushing each line immediately."""
     fallback_code = load_fallback_leaf_code(mms_path)
@@ -201,6 +315,9 @@ def run_coder(
     workers = concurrency if concurrency is not None else int(os.environ.get("CODER_CONCURRENCY", str(DEFAULT_CONCURRENCY)))
     workers = max(1, workers)
 
+    if limit is not None and limit < 0:
+        limit = 0
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     written = 0
     seen_ids: set[str] = set()
@@ -209,6 +326,8 @@ def run_coder(
         if client is None or workers == 1:
             with input_path.open("r", encoding="utf-8", errors="replace") as in_fh:
                 for line_no, raw_line in enumerate(in_fh, 1):
+                    if limit is not None and written >= limit:
+                        break
                     line = raw_line.strip()
                     if not line:
                         continue
@@ -230,23 +349,27 @@ def run_coder(
                         continue
                     seen_ids.add(id_key)
 
-                    codes = code_note(
-                        record.get("text"),
+                    codes, debug_info = _code_note_with_debug(
+                        note_id=note_id,
+                        text=record.get("text"),
                         mms_path=mms_path,
                         index_path=index_path,
                         fallback_code=fallback_code,
                         client=client,
                         budget=budget,
                     )
+                    if debug_dir is not None:
+                        _write_debug_record(debug_dir, debug_info)
                     out_fh.write(json.dumps({"id": note_id, "codes": codes}, ensure_ascii=False) + "\n")
                     out_fh.flush()
                     written += 1
         else:
-            records = _read_unique_records(input_path)
+            records = _read_unique_records(input_path, limit=limit)
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 future_to_id = {
                     pool.submit(
-                        code_note,
+                        _code_note_with_debug,
+                        note_id,
                         text,
                         mms_path,
                         index_path,
@@ -259,22 +382,54 @@ def run_coder(
                 for fut in as_completed(future_to_id):
                     note_id = future_to_id[fut]
                     try:
-                        codes = fut.result()
+                        codes, debug_info = fut.result()
                     except Exception as exc:  # pragma: no cover - defensive runtime guard
                         print(f"warning: coding failed for {note_id!r}: {exc}", file=sys.stderr)
                         codes = [fallback_code]
+                        debug_info = {
+                            "id": note_id,
+                            "extracted": None,
+                            "retrieval_query": "",
+                            "candidates": [],
+                            "selected_raw": None,
+                            "final_codes": codes,
+                            "used_fallback": True,
+                            "calls": 0,
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "cost_usd": 0.0,
+                        }
+                    if debug_dir is not None:
+                        _write_debug_record(debug_dir, debug_info)
                     out_fh.write(json.dumps({"id": note_id, "codes": codes}, ensure_ascii=False) + "\n")
                     out_fh.flush()
                     written += 1
 
+    summary = budget.summary()
+    summary["notes_written"] = written
+    summary["concurrency"] = workers
+    cfg = getattr(client, "config", None)
+    if cfg is not None:
+        summary["provider"] = cfg.provider
+        summary["extract_model"] = cfg.extract_model
+        summary["select_model"] = cfg.select_model
+        summary["is_dev_endpoint"] = cfg.is_dev_endpoint
+
+    if debug_dir is not None:
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        (debug_dir / "_run_summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+            newline="\n",
+        )
+
     if client is not None:
-        s = budget.summary()
-        per_note = s["cost_usd"] / written if written else 0.0
+        per_note = summary["cost_usd"] / written if written else 0.0
         print(
-            f"llm summary: calls={s['calls']} retries={s['retries']} "
-            f"in_tok={s['input_tokens']} out_tok={s['output_tokens']} "
-            f"cost=${s['cost_usd']:.4f} (${per_note:.5f}/note) "
-            f"elapsed={s['elapsed_s']:.1f}s stopped={s['stopped_reason']}",
+            f"llm summary: calls={summary['calls']} retries={summary['retries']} "
+            f"in_tok={summary['input_tokens']} out_tok={summary['output_tokens']} "
+            f"cost=${summary['cost_usd']:.4f} (${per_note:.5f}/note) "
+            f"elapsed={summary['elapsed_s']:.1f}s stopped={summary['stopped_reason']}",
             file=sys.stderr,
         )
     return written
@@ -296,6 +451,8 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(os.environ.get("INDEX_PATH", str(DEFAULT_INDEX_PATH))),
         help="Path to data/index/leaves_index.jsonl",
     )
+    parser.add_argument("--limit", type=int, default=None, help="Process only the first N unique notes")
+    parser.add_argument("--debug-dir", type=Path, default=None, help="Write per-note debug JSON files here")
     args = parser.parse_args(argv)
     count = run_coder(
         args.input_path,
@@ -303,6 +460,8 @@ def main(argv: list[str] | None = None) -> int:
         mms_path=args.mms,
         index_path=args.index,
         use_env_client=True,
+        limit=args.limit,
+        debug_dir=args.debug_dir,
     )
     print(f"wrote {count} predictions to {args.output_path}", file=sys.stderr)
     return 0

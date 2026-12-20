@@ -11,6 +11,7 @@ import json
 import os
 import random
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -68,6 +69,8 @@ class LLMConfig:
     timeout_s: float = 30.0
     max_retries: int = 2
     base_backoff_s: float = 1.0
+    openai_url: str = OPENAI_URL
+    is_dev_endpoint: bool = False
 
 
 class LLMClient(Protocol):
@@ -95,6 +98,23 @@ def _env_int(name: str, default: int) -> int:
     return int(raw.strip())
 
 
+def _normalize_openai_url(base_url: str) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    if cleaned.endswith("/chat/completions"):
+        return cleaned
+    return f"{cleaned}/chat/completions"
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    s = value.strip()
+    try:
+        return max(0.0, min(60.0, float(s)))
+    except ValueError:
+        return None
+
+
 def load_config_from_env() -> LLMConfig | None:
     """Build LLMConfig from environment variables only, or None if no key is set."""
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -118,16 +138,30 @@ def load_config_from_env() -> LLMConfig | None:
     max_retries = _env_int("LLM_MAX_RETRIES", 2)
 
     if provider == "openai":
+        raw_base_url = os.environ.get("OPENAI_BASE_URL", "").strip()
+        is_dev = bool(raw_base_url)
+        if is_dev:
+            openai_url = _normalize_openai_url(raw_base_url)
+            default_in_price = 0.0
+            default_out_price = 0.0
+            print("DEV MODE: non-OpenAI endpoint, not for submission", file=sys.stderr, flush=True)
+        else:
+            openai_url = OPENAI_URL
+            default_in_price = DEFAULT_OPENAI_INPUT_PRICE_PER_M
+            default_out_price = DEFAULT_OPENAI_OUTPUT_PRICE_PER_M
+
         base_model = os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip() or DEFAULT_OPENAI_MODEL
         return LLMConfig(
             provider="openai",
             api_key=openai_key,
             extract_model=os.environ.get("OPENAI_EXTRACT_MODEL", base_model).strip() or base_model,
             select_model=os.environ.get("OPENAI_SELECT_MODEL", base_model).strip() or base_model,
-            input_price_per_m=_env_float("OPENAI_INPUT_PRICE_PER_M", DEFAULT_OPENAI_INPUT_PRICE_PER_M),
-            output_price_per_m=_env_float("OPENAI_OUTPUT_PRICE_PER_M", DEFAULT_OPENAI_OUTPUT_PRICE_PER_M),
+            input_price_per_m=_env_float("OPENAI_INPUT_PRICE_PER_M", default_in_price),
+            output_price_per_m=_env_float("OPENAI_OUTPUT_PRICE_PER_M", default_out_price),
             timeout_s=timeout_s,
             max_retries=max_retries,
+            openai_url=openai_url,
+            is_dev_endpoint=is_dev,
         )
 
     base_model = os.environ.get("ANTHROPIC_MODEL", DEFAULT_ANTHROPIC_MODEL).strip() or DEFAULT_ANTHROPIC_MODEL
@@ -194,9 +228,10 @@ class HTTPSLLMClient:
             headers = {
                 "Authorization": f"Bearer {self.config.api_key}",
                 "Content-Type": "application/json",
+                "User-Agent": "sugen-icd11-coder/1.0",
             }
             return urllib.request.Request(
-                OPENAI_URL,
+                self.config.openai_url,
                 data=json.dumps(payload).encode("utf-8"),
                 method="POST",
                 headers=headers,
@@ -213,6 +248,7 @@ class HTTPSLLMClient:
             "x-api-key": self.config.api_key,
             "anthropic-version": ANTHROPIC_VERSION,
             "Content-Type": "application/json",
+            "User-Agent": "sugen-icd11-coder/1.0",
         }
         return urllib.request.Request(
             ANTHROPIC_URL,
@@ -293,11 +329,11 @@ class HTTPSLLMClient:
                 last_err = LLMError(f"{self.config.provider} HTTP {exc.code} ({exc.reason})", retryable=retryable, status_code=exc.code)
                 if not retryable or attempt == attempts - 1:
                     raise last_err from None
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                if retry_after and retry_after.strip().isdigit():
-                    sleep_s = min(15.0, float(retry_after.strip()))
+                retry_after = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
+                if retry_after is not None:
+                    sleep_s = retry_after
                 else:
-                    sleep_s = min(15.0, self.config.base_backoff_s * (2 ** attempt) + random.uniform(0.0, 0.3))
+                    sleep_s = min(60.0, self.config.base_backoff_s * (2 ** attempt) + random.uniform(0.0, 0.3))
                 time.sleep(sleep_s)
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
                 last_err = LLMError(f"{self.config.provider} {type(exc).__name__}: {exc}", retryable=True)

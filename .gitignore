@@ -42,6 +42,7 @@ ENV/
 
 # Runtime I/O artifacts
 out/
+debug/
 *.bundle
 
 # Raw downloaded WHO API responses (fetched locally, not committed)

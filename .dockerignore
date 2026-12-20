@@ -8,6 +8,7 @@ data/raw_sources/
 
 # Runtime I/O and git metadata
 out/
+debug/
 in/
 .git
 .gitignore
