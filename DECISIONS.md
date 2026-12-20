@@ -101,3 +101,14 @@ considered, evidence, and what to revisit.
 - **Options considered:** (a) Keep `COPY data/ ./data/`; (b) add `.dockerignore` and copy only `coder/`, `data/mms-2026-01.json`, and `data/index/`.
 - **Evidence:** Raw WHO JSON files (`15,912` files) and `.env` secrets live locally under the repo tree and must never leak into the Docker build context or image.
 - **Revisit:** Confirm final image contents and size once Docker Desktop is running (Phase 6/7).
+
+## D12 — Two-call stdlib LLM pipeline, verified cheap model defaults, and guards (Phase 3)
+- **Date/Time:** 2026-12-20T23:34+05:30
+- **Commit:** `feat(phase3): add two-call LLM pipeline, budget/time guards, and fake-client tests`
+- **Decision:** Implement the two-call pipeline (`extract` -> `retrieve(40)` -> `select`) over plain-HTTPS stdlib `urllib.request` (with `ProxyHandler()` honoring `HTTPS_PROXY`), zero new runtime dependencies. Default models and prices (all overridable via env vars):
+  - OpenAI: `gpt-4.1-nano` (`$0.10` / 1M input, `$0.40` / 1M output; projected `~$0.12` per 300 notes at ~2,900 in + 260 out tokens/note).
+  - Anthropic: `claude-haiku-5-5` (`$0.10` / 1M input, `$0.50` / 1M output for prompts <=100K tokens; projected `~$0.13` per 300 notes).
+  - Guards: hard budget stop at `85%` of `$1.00` (`$0.85`), wall-clock guard at `50` minutes, concurrency `8`, per-call timeout `30s`, HTTP retry with exponential backoff, JSON/schema validation with one retry, leaf-only dedupe + pad to 3 from retrieval, and full fallback to retrieval top-3 on any error or missing key.
+- **Options considered:** (a) Install `openai` / `anthropic` SDKs; (b) pure-stdlib `urllib.request` with `ProxyHandler`; (c) stronger selector like `gpt-4.1-mini` (`$0.40`/`$1.60` per 1M, `~$0.34`/300 notes) vs cheap default `gpt-4.1-nano` / `claude-haiku-5-5`.
+- **Evidence:** Pure stdlib keeps Docker build minimal and avoids SDK version drift. Verified pricing sources on 2026-12-20 (`openai.com` / `microsoft.com` pricing and `anthropic.com` / `claude.com` docs). Both cheap defaults leave >6x headroom below the `$0.85` hard stop, while `OPENAI_SELECT_MODEL` / `ANTHROPIC_SELECT_MODEL` allow upgrading Call 2 without code changes. All tests pass offline using a fake LLM client (zero real API calls).
+- **Revisit:** Measure real dev accuracy, latency, and cost/note once API keys are enabled; evaluate `gpt-4.1-mini` as selector (`OPENAI_SELECT_MODEL`) against `gpt-4.1-nano` in Phase 4/5 if selection errors dominate.
