@@ -82,12 +82,16 @@ def validate_extraction(obj: Any) -> dict[str, Any]:
     }
 
 
-def extract_diagnosis(note_text: str, client: LLMClient) -> dict[str, Any] | None:
+def extract_diagnosis(
+    note_text: str,
+    client: LLMClient,
+    error_sink: list[tuple[str, str]] | None = None,
+) -> dict[str, Any] | None:
     """Run Call 1 extraction with JSON/schema validation and one retry.
 
     Re-raises BudgetExceededError / TimeLimitExceededError so callers stop LLM
     calls immediately. Returns None on parse/schema/API failure so the caller
-    falls back to raw-note retrieval.
+    falls back to raw-note retrieval, recording (reason, message) in error_sink.
     """
     if not isinstance(note_text, str) or not note_text.strip():
         return None
@@ -107,11 +111,16 @@ def extract_diagnosis(note_text: str, client: LLMClient) -> dict[str, Any] | Non
             return validate_extraction(parsed)
         except (BudgetExceededError, TimeLimitExceededError):
             raise
-        except LLMError:
+        except LLMError as exc:
+            if error_sink is not None:
+                reason = "timeout" if exc.is_timeout else "llm_error"
+                error_sink.append((reason, str(exc)))
             return None
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as exc:
             if attempt == 0:
                 continue
+            if error_sink is not None:
+                error_sink.append(("bad_json", f"extract schema/JSON error: {exc}"))
             return None
     return None
 

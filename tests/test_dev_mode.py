@@ -212,3 +212,105 @@ def test_limit_debug_dir_and_run_dev_report(tmp_path: Path):
     # g1: 2 calls (800 in / 160 out); g2: extract + select empty + 1 retry = 3 calls (1200 in / 240 out)
     assert report["total_input_tokens"] == 2000
     assert report["total_output_tokens"] == 400
+
+
+def test_env_client_with_custom_base_url_is_called_and_errors_logged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+):
+    fake_secret = "gsk_TESTSECRET1234567890"
+    monkeypatch.setenv("OPENAI_API_KEY", fake_secret)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "fake-deprecated-model")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("CODER_PROVIDER", raising=False)
+
+    seen_urls: list[str] = []
+
+    def fake_opener_404(self, req, timeout=30.0):
+        seen_urls.append(req.full_url)
+        body = json.dumps({
+            "error": {"message": f"model decommissioned (bad key {fake_secret})"}
+        }).encode("utf-8")
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(body))
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_opener_404)
+
+    inp = tmp_path / "in.jsonl"
+    out = tmp_path / "out.jsonl"
+    dbg = tmp_path / "dbg"
+    inp.write_text(json.dumps({"id": "n1", "text": "fever chills falciparum malaria"}) + "\n", encoding="utf-8")
+
+    count = coder_main.run_coder(
+        inp,
+        out,
+        DEFAULT_MMS_PATH,
+        use_env_client=True,
+        concurrency=1,
+        debug_dir=dbg,
+    )
+    assert count == 1
+    assert seen_urls == [
+        "https://api.groq.com/openai/v1/chat/completions",
+        "https://api.groq.com/openai/v1/chat/completions",
+    ]
+    err = capsys.readouterr().err
+    assert "DEV MODE: non-OpenAI endpoint, not for submission" in err
+    assert "fallback reasons: no_key=0, llm_error=1, budget=0, timeout=0, exception=0" in err
+    assert "HTTP 404" in err
+    assert "model decommissioned" in err
+    assert fake_secret not in err
+
+    n1_dbg = json.loads((dbg / "n1.json").read_text(encoding="utf-8"))
+    assert n1_dbg["used_fallback"] is True
+    assert n1_dbg["fallback_reason"] == "llm_error"
+    assert "HTTP 404" in n1_dbg["error"]
+    assert fake_secret not in n1_dbg["error"]
+    assert "[REDACTED]" in n1_dbg["error"]
+
+
+def test_check_llm_cli_ok_and_error(monkeypatch: pytest.MonkeyPatch, capsys):
+    fake_secret = "gsk_CHECKSECRET123456789"
+    monkeypatch.setenv("OPENAI_API_KEY", fake_secret)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "fake-ok-model")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    import urllib.request
+
+    class _OkResp:
+        def read(self):
+            return json.dumps({
+                "choices": [{"message": {"content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 5},
+            }).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", lambda self, req, timeout=30.0: _OkResp())
+    rc_ok = coder_main.main(["--check-llm"])
+    out_ok = capsys.readouterr().out
+    assert rc_ok == 0
+    assert "host=api.groq.com" in out_ok
+    assert "model=fake-ok-model" in out_ok
+    assert "ok (" in out_ok
+    assert fake_secret not in out_ok
+
+    def fake_401(self, req, timeout=30.0):
+        body = json.dumps({"error": {"message": f"Invalid key {fake_secret}"}}).encode("utf-8")
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_401)
+    rc_err = coder_main.main(["--check-llm"])
+    out_err = capsys.readouterr().out
+    assert rc_err == 1
+    assert "host=api.groq.com" in out_err
+    assert "HTTP 401" in out_err
+    assert "Invalid key" in out_err
+    assert fake_secret not in out_err

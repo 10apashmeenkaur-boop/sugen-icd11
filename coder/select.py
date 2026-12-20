@@ -99,11 +99,13 @@ def select_codes(
     client: LLMClient,
     mms_path: Path = DEFAULT_MMS_PATH,
     index_path: Path = DEFAULT_INDEX_PATH,
+    error_sink: list[tuple[str, str]] | None = None,
 ) -> list[str] | None:
     """Run Call 2 selection with JSON/code validation and one retry.
 
     Re-raises BudgetExceededError / TimeLimitExceededError so callers switch to
-    fallback immediately. Returns None on parse/API/empty-valid-code failure.
+    fallback immediately. Returns None on parse/API/empty-valid-code failure,
+    recording (reason, message) in error_sink.
     """
     if not candidates:
         return None
@@ -136,13 +138,20 @@ def select_codes(
                 return valid
             if attempt == 0:
                 continue
+            if error_sink is not None:
+                error_sink.append(("bad_json", "select returned no valid candidate codes"))
             return None
         except (BudgetExceededError, TimeLimitExceededError):
             raise
-        except LLMError:
+        except LLMError as exc:
+            if error_sink is not None:
+                reason = "timeout" if exc.is_timeout else "llm_error"
+                error_sink.append((reason, str(exc)))
             return None
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as exc:
             if attempt == 0:
                 continue
+            if error_sink is not None:
+                error_sink.append(("bad_json", f"select schema/JSON error: {exc}"))
             return None
     return None

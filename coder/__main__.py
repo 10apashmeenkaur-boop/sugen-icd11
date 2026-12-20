@@ -29,7 +29,15 @@ from coder.budget import (
     TimeLimitExceededError,
 )
 from coder.extract import build_retrieval_query, extract_diagnosis
-from coder.llm import LLMClient, LLMResponse, build_default_client
+from coder.llm import (
+    LLMClient,
+    LLMResponse,
+    build_default_client,
+    check_llm_connection,
+    endpoint_host,
+    load_config_from_env,
+    redact_secrets,
+)
 from coder.retrieve import DEFAULT_INDEX_PATH, get_index, search
 from coder.select import select_codes
 from coder.validate import DEFAULT_MMS_PATH, MMSCatalog, load_catalog, norm
@@ -163,6 +171,9 @@ def _code_note_with_debug(
             "selected_raw": None,
             "final_codes": final_codes,
             "used_fallback": True,
+            "fallback_reason": "empty_note",
+            "error": None,
+            "extract_error": None,
             "calls": 0,
             "input_tokens": 0,
             "output_tokens": 0,
@@ -170,7 +181,7 @@ def _code_note_with_debug(
         }
 
     # Retrieval-only path when no LLM client or budget/time guard already tripped.
-    if client is None or (budget is not None and not budget.check_can_call()[0]):
+    if client is None:
         hits = _safe_search(raw_note, k=3, mms_path=mms_path, index_path=index_path)
         final_codes = finalize_codes(None, hits, catalog, fallback_code)
         return final_codes, {
@@ -181,19 +192,50 @@ def _code_note_with_debug(
             "selected_raw": None,
             "final_codes": final_codes,
             "used_fallback": True,
+            "fallback_reason": "no_key",
+            "error": None,
+            "extract_error": None,
             "calls": 0,
             "input_tokens": 0,
             "output_tokens": 0,
             "cost_usd": 0.0,
         }
 
+    if budget is not None:
+        allowed, guard_reason = budget.check_can_call()
+        if not allowed:
+            hits = _safe_search(raw_note, k=3, mms_path=mms_path, index_path=index_path)
+            final_codes = finalize_codes(None, hits, catalog, fallback_code)
+            return final_codes, {
+                "id": note_id,
+                "extracted": None,
+                "retrieval_query": raw_note,
+                "candidates": [{"code": c, "title": t, "score": s} for c, t, s in hits],
+                "selected_raw": None,
+                "final_codes": final_codes,
+                "used_fallback": True,
+                "fallback_reason": guard_reason or "budget",
+                "error": None,
+                "extract_error": None,
+                "calls": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+            }
+
     meter = _NoteCountingClient(client)
     extracted: dict[str, Any] | None = None
-    guarded = False
+    extract_errors: list[tuple[str, str]] = []
+    select_errors: list[tuple[str, str]] = []
+    guarded_reason: str | None = None
     try:
-        extracted = extract_diagnosis(raw_note, meter)
-    except (BudgetExceededError, TimeLimitExceededError):
-        guarded = True
+        extracted = extract_diagnosis(raw_note, meter, error_sink=extract_errors)
+    except BudgetExceededError as exc:
+        guarded_reason = "budget"
+        extract_errors.append(("budget", redact_secrets(exc)))
+    except TimeLimitExceededError as exc:
+        guarded_reason = "timeout"
+        extract_errors.append(("timeout", redact_secrets(exc)))
 
     query = build_retrieval_query(extracted, raw_note)
     candidates = _safe_search(
@@ -205,18 +247,49 @@ def _code_note_with_debug(
     )
 
     selected: list[str] | None = None
-    if not guarded and candidates and (budget is None or budget.check_can_call()[0]):
-        try:
-            selected = select_codes(
-                note_text=raw_note,
-                extracted=extracted,
-                candidates=candidates,
-                client=meter,
-                mms_path=mms_path,
-                index_path=index_path,
-            )
-        except (BudgetExceededError, TimeLimitExceededError):
-            selected = None
+    if guarded_reason is None and candidates:
+        if budget is not None:
+            allowed, guard_reason = budget.check_can_call()
+            if not allowed:
+                guarded_reason = "budget" if guard_reason == "budget" else "timeout"
+        if guarded_reason is None:
+            try:
+                selected = select_codes(
+                    note_text=raw_note,
+                    extracted=extracted,
+                    candidates=candidates,
+                    client=meter,
+                    mms_path=mms_path,
+                    index_path=index_path,
+                    error_sink=select_errors,
+                )
+            except BudgetExceededError as exc:
+                guarded_reason = "budget"
+                select_errors.append(("budget", redact_secrets(exc)))
+            except TimeLimitExceededError as exc:
+                guarded_reason = "timeout"
+                select_errors.append(("timeout", redact_secrets(exc)))
+
+    fallback_reason: str | None = None
+    error_msg: str | None = None
+    extract_error_msg = redact_secrets(extract_errors[-1][1]) if extract_errors else None
+    if selected is None:
+        if guarded_reason is not None:
+            fallback_reason = guarded_reason
+            if select_errors:
+                error_msg = redact_secrets(select_errors[-1][1])
+            elif extract_errors:
+                error_msg = extract_error_msg
+        elif select_errors:
+            fallback_reason = select_errors[-1][0]
+            error_msg = redact_secrets(select_errors[-1][1])
+        elif extract_errors:
+            fallback_reason = extract_errors[-1][0]
+            error_msg = extract_error_msg
+        elif not candidates:
+            fallback_reason = "no_candidates"
+        else:
+            fallback_reason = "llm_error"
 
     final_codes = finalize_codes(selected, candidates, catalog, fallback_code)
     debug_info = {
@@ -227,6 +300,9 @@ def _code_note_with_debug(
         "selected_raw": selected,
         "final_codes": final_codes,
         "used_fallback": selected is None,
+        "fallback_reason": fallback_reason,
+        "error": error_msg,
+        "extract_error": extract_error_msg,
         "calls": meter.calls,
         "input_tokens": meter.input_tokens,
         "output_tokens": meter.output_tokens,
@@ -321,6 +397,29 @@ def run_coder(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     written = 0
     seen_ids: set[str] = set()
+    reason_counts: dict[str, int] = {
+        "no_key": 0,
+        "llm_error": 0,
+        "budget": 0,
+        "timeout": 0,
+        "exception": 0,
+        "bad_json": 0,
+    }
+    first_error: str | None = None
+
+    def _record_debug(dbg: dict[str, Any]) -> None:
+        nonlocal first_error
+        reason = dbg.get("fallback_reason")
+        if reason:
+            if reason == "wall_clock":
+                reason = "timeout"
+            if reason in reason_counts:
+                reason_counts[reason] += 1
+        err = dbg.get("error") or dbg.get("extract_error")
+        if err and first_error is None:
+            first_error = redact_secrets(err)
+        if debug_dir is not None:
+            _write_debug_record(debug_dir, dbg)
 
     with output_path.open("w", encoding="utf-8", newline="\n") as out_fh:
         if client is None or workers == 1:
@@ -349,17 +448,37 @@ def run_coder(
                         continue
                     seen_ids.add(id_key)
 
-                    codes, debug_info = _code_note_with_debug(
-                        note_id=note_id,
-                        text=record.get("text"),
-                        mms_path=mms_path,
-                        index_path=index_path,
-                        fallback_code=fallback_code,
-                        client=client,
-                        budget=budget,
-                    )
-                    if debug_dir is not None:
-                        _write_debug_record(debug_dir, debug_info)
+                    try:
+                        codes, debug_info = _code_note_with_debug(
+                            note_id=note_id,
+                            text=record.get("text"),
+                            mms_path=mms_path,
+                            index_path=index_path,
+                            fallback_code=fallback_code,
+                            client=client,
+                            budget=budget,
+                        )
+                    except Exception as exc:  # pragma: no cover - defensive runtime guard
+                        err_text = redact_secrets(f"{type(exc).__name__}: {exc}")
+                        print(f"warning: coding failed for {note_id!r}: {err_text}", file=sys.stderr)
+                        codes = [fallback_code]
+                        debug_info = {
+                            "id": note_id,
+                            "extracted": None,
+                            "retrieval_query": "",
+                            "candidates": [],
+                            "selected_raw": None,
+                            "final_codes": codes,
+                            "used_fallback": True,
+                            "fallback_reason": "exception",
+                            "error": err_text,
+                            "extract_error": None,
+                            "calls": 0,
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "cost_usd": 0.0,
+                        }
+                    _record_debug(debug_info)
                     out_fh.write(json.dumps({"id": note_id, "codes": codes}, ensure_ascii=False) + "\n")
                     out_fh.flush()
                     written += 1
@@ -384,7 +503,8 @@ def run_coder(
                     try:
                         codes, debug_info = fut.result()
                     except Exception as exc:  # pragma: no cover - defensive runtime guard
-                        print(f"warning: coding failed for {note_id!r}: {exc}", file=sys.stderr)
+                        err_text = redact_secrets(f"{type(exc).__name__}: {exc}")
+                        print(f"warning: coding failed for {note_id!r}: {err_text}", file=sys.stderr)
                         codes = [fallback_code]
                         debug_info = {
                             "id": note_id,
@@ -394,13 +514,15 @@ def run_coder(
                             "selected_raw": None,
                             "final_codes": codes,
                             "used_fallback": True,
+                            "fallback_reason": "exception",
+                            "error": err_text,
+                            "extract_error": None,
                             "calls": 0,
                             "input_tokens": 0,
                             "output_tokens": 0,
                             "cost_usd": 0.0,
                         }
-                    if debug_dir is not None:
-                        _write_debug_record(debug_dir, debug_info)
+                    _record_debug(debug_info)
                     out_fh.write(json.dumps({"id": note_id, "codes": codes}, ensure_ascii=False) + "\n")
                     out_fh.flush()
                     written += 1
@@ -408,6 +530,8 @@ def run_coder(
     summary = budget.summary()
     summary["notes_written"] = written
     summary["concurrency"] = workers
+    summary["fallback_reasons"] = reason_counts
+    summary["first_error"] = first_error
     cfg = getattr(client, "config", None)
     if cfg is not None:
         summary["provider"] = cfg.provider
@@ -432,13 +556,47 @@ def run_coder(
             f"elapsed={summary['elapsed_s']:.1f}s stopped={summary['stopped_reason']}",
             file=sys.stderr,
         )
+    if any(reason_counts.values()) or first_error:
+        extra = f", bad_json={reason_counts['bad_json']}" if reason_counts["bad_json"] else ""
+        print(
+            f"fallback reasons: no_key={reason_counts['no_key']}, "
+            f"llm_error={reason_counts['llm_error']}, "
+            f"budget={reason_counts['budget']}, "
+            f"timeout={reason_counts['timeout']}, "
+            f"exception={reason_counts['exception']}{extra}",
+            file=sys.stderr,
+        )
+        if first_error:
+            print(f"first error: {first_error}", file=sys.stderr)
     return written
+
+
+def run_check_llm() -> int:
+    """Make one tiny diagnostic LLM call and report ok or redacted error."""
+    cfg = load_config_from_env()
+    if cfg is None:
+        print("no_key: OPENAI_API_KEY and ANTHROPIC_API_KEY are not set", file=sys.stderr)
+        return 1
+    host = endpoint_host(cfg)
+    budget = BudgetTracker(
+        max_budget_usd=float(os.environ.get("CODER_BUDGET_USD", str(DEFAULT_BUDGET_USD))),
+        stop_ratio=float(os.environ.get("CODER_BUDGET_STOP_RATIO", str(DEFAULT_STOP_RATIO))),
+        wall_clock_limit_s=float(os.environ.get("CODER_WALL_CLOCK_MINUTES", str(DEFAULT_WALL_CLOCK_S / 60.0))) * 60.0,
+    )
+    from coder.llm import HTTPSLLMClient
+
+    client = HTTPSLLMClient(cfg, budget)
+    ok, detail = check_llm_connection(client)
+    print(f"host={host} model={cfg.extract_model} provider={cfg.provider}")
+    print(detail)
+    return 0 if ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ICD-11 MMS coder")
-    parser.add_argument("input_path", type=Path, help="Input JSONL with {id, text}")
-    parser.add_argument("output_path", type=Path, help="Output JSONL with {id, codes}")
+    parser.add_argument("input_path", type=Path, nargs="?", help="Input JSONL with {id, text}")
+    parser.add_argument("output_path", type=Path, nargs="?", help="Output JSONL with {id, codes}")
+    parser.add_argument("--check-llm", action="store_true", help="Run one tiny LLM connectivity check and exit")
     parser.add_argument(
         "--mms",
         type=Path,
@@ -454,6 +612,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=None, help="Process only the first N unique notes")
     parser.add_argument("--debug-dir", type=Path, default=None, help="Write per-note debug JSON files here")
     args = parser.parse_args(argv)
+    if args.check_llm:
+        return run_check_llm()
+    if args.input_path is None or args.output_path is None:
+        parser.error("input_path and output_path are required unless --check-llm is given")
     count = run_coder(
         args.input_path,
         args.output_path,

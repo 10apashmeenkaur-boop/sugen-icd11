@@ -14,6 +14,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -37,15 +38,65 @@ DEFAULT_ANTHROPIC_OUTPUT_PRICE_PER_M = 0.50
 
 RETRYABLE_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 _FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
+_SECRET_TOKEN_RE = re.compile(r"\b(?:sk|gsk|xai)-[A-Za-z0-9_\-]{8,}\b")
+_BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"']+", re.IGNORECASE)
+
+
+def redact_secrets(text: object, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Redact API keys and Bearer tokens from error/log messages."""
+    s = str(text)
+    candidates = [
+        os.environ.get("OPENAI_API_KEY", "").strip(),
+        os.environ.get("ANTHROPIC_API_KEY", "").strip(),
+        *extra_secrets,
+    ]
+    for secret in candidates:
+        if secret and len(secret) >= 6 and secret in s:
+            s = s.replace(secret, "[REDACTED]")
+    s = _BEARER_RE.sub(r"\1[REDACTED]", s)
+    s = _SECRET_TOKEN_RE.sub("[REDACTED]", s)
+    return s
+
+
+def _extract_http_error_detail(exc: urllib.error.HTTPError, api_key: str) -> str:
+    """Safely read a short redacted error snippet from an HTTPError body."""
+    try:
+        raw = exc.read(600)
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    text = raw.decode("utf-8", errors="replace").strip()
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                text = str(err["message"])
+            elif isinstance(err, str) and err:
+                text = err
+            elif data.get("message"):
+                text = str(data["message"])
+    except json.JSONDecodeError:
+        pass
+    text = " ".join(text.split())[:240]
+    return redact_secrets(text, (api_key,))
 
 
 class LLMError(RuntimeError):
     """Error raised for failed LLM requests."""
 
-    def __init__(self, message: str, retryable: bool = False, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        retryable: bool = False,
+        status_code: int | None = None,
+        is_timeout: bool = False,
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.status_code = status_code
+        self.is_timeout = is_timeout
 
 
 @dataclass(frozen=True)
@@ -326,7 +377,16 @@ class HTTPSLLMClient:
                 return parsed
             except urllib.error.HTTPError as exc:
                 retryable = exc.code in RETRYABLE_HTTP_CODES
-                last_err = LLMError(f"{self.config.provider} HTTP {exc.code} ({exc.reason})", retryable=retryable, status_code=exc.code)
+                detail = _extract_http_error_detail(exc, self.config.api_key)
+                msg = f"{self.config.provider} HTTP {exc.code} ({exc.reason})"
+                if detail:
+                    msg = f"{msg}: {detail}"
+                last_err = LLMError(
+                    redact_secrets(msg, (self.config.api_key,)),
+                    retryable=retryable,
+                    status_code=exc.code,
+                    is_timeout=(exc.code == 408),
+                )
                 if not retryable or attempt == attempts - 1:
                     raise last_err from None
                 retry_after = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
@@ -336,13 +396,39 @@ class HTTPSLLMClient:
                     sleep_s = min(60.0, self.config.base_backoff_s * (2 ** attempt) + random.uniform(0.0, 0.3))
                 time.sleep(sleep_s)
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-                last_err = LLMError(f"{self.config.provider} {type(exc).__name__}: {exc}", retryable=True)
+                is_to = isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+                msg = redact_secrets(f"{self.config.provider} {type(exc).__name__}: {exc}", (self.config.api_key,))
+                last_err = LLMError(msg, retryable=True, is_timeout=is_to)
                 if attempt == attempts - 1:
                     raise last_err from None
                 sleep_s = min(15.0, self.config.base_backoff_s * (2 ** attempt) + random.uniform(0.0, 0.3))
                 time.sleep(sleep_s)
 
-        raise LLMError(f"{self.config.provider} request failed: {last_err}", retryable=True)
+        raise LLMError(redact_secrets(f"{self.config.provider} request failed: {last_err}", (self.config.api_key,)), retryable=True)
+
+
+def endpoint_host(config: LLMConfig) -> str:
+    """Return the hostname of the configured LLM endpoint."""
+    url = config.openai_url if config.provider == "openai" else ANTHROPIC_URL
+    return urllib.parse.urlsplit(url).netloc or url
+
+
+def check_llm_connection(client: LLMClient) -> tuple[bool, str]:
+    """Make one tiny diagnostic call and return (ok, redacted_status_message)."""
+    try:
+        resp = client.complete(
+            system_prompt='Reply with strict JSON only: {"ok": true}',
+            user_prompt="ping",
+            role="extract",
+            max_tokens=32,
+            json_mode=True,
+        )
+        preview = " ".join(resp.text.split())[:80]
+        return True, f"ok (in_tok={resp.input_tokens}, out_tok={resp.output_tokens}, reply={preview!r})"
+    except Exception as exc:
+        cfg = getattr(client, "config", None)
+        extra = (cfg.api_key,) if cfg is not None else ()
+        return False, redact_secrets(f"{type(exc).__name__}: {exc}", extra)
 
 
 def build_default_client(budget: BudgetTracker) -> LLMClient | None:
