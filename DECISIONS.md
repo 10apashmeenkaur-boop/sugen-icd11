@@ -72,3 +72,11 @@ considered, evidence, and what to revisit.
   - `z_siblings=False`: identical through recall@20, recall@40 `34/60 (0.567)` (`typed_consult` `0.552`) — injecting up to 8 `z_sibling`s displaced 1 gold code from ranks 33–40.
   - `eval/score.py`: `notes 60  missing predictions 0  invalid codes 0  duplicate ids 0` → **`SCORE 10.0 / 75`** (up from `0.0 / 75`).
 - **Revisit:** (1) Titles-only misses synonyms/abbreviations heavily, especially on `short_consult` (`r@40=0.375`) — address in Phase 2b-B via WHO ICD-API `2026-01` `indexTerm`/`inclusion`/`definition` enrichment and dense embeddings. (2) Keep `z_sibling` injection conservative (or append beyond 40 / let the Phase 3 selector see both) once recall@40 is stronger. (3) Passing the already-loaded `catalog` into `parent()`/`z_sibling()` will cut `z_sibling` overhead from `8.5 ms/note` to `~1.5 ms/note`.
+
+## D09 — Keep-alive, polite concurrency, and adaptive throttling in `scripts/fetch_who.py`
+- **Date/Time:** 2026-12-20T17:34+05:30
+- **Commit:** `feat(phase2b-B): add keep-alive, adaptive concurrency, and rate limiting to fetch_who.py`
+- **Decision:** Add thread-local HTTPS keep-alive (`http.client.HTTPSConnection`), `--workers` (default `4`, max `8`), shared rate limiter (`--rate`, default `6.0 req/s`), thread-safe OAuth token refresh with generation counter, `Retry-After` + backoff on 429/5xx, automatic worker/rate scale-down on sustained errors, resume + atomic writes, and end-of-run summary listing failed codes.
+- **Options considered:** (a) Keep sequential `urllib.request` (`0.91 req/s`, ~4.9h for 15,912 leaves); (b) add `requests`/`httpx` third-party dependency; (c) pure-stdlib `http.client` keep-alive + `ThreadPoolExecutor` + adaptive throttling.
+- **Evidence:** Zero added dependencies. Tested on 200 new leaf codes (`--workers 4 --rate 6.0 --limit-pending 200`): `fetched=200 skipped=20 failed=0 elapsed=33.7s avg_rate=5.94 req/s` (~44 min remaining for 15,692 unsaved leaves, ~45 min for all 15,912; 6.5x faster than sequential).
+- **Revisit:** Re-evaluate `--rate` / `--workers` only if WHO returns 429s during the full run; keep raw JSON gitignored and build the committed compact index offline in Phase 2b-B-2.
