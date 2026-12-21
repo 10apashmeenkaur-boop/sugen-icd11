@@ -12,6 +12,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -40,6 +41,7 @@ RETRYABLE_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 _FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
 _SECRET_TOKEN_RE = re.compile(r"\b(?:sk|gsk|xai)-[A-Za-z0-9_\-]{8,}\b")
 _BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"']+", re.IGNORECASE)
+_TRY_AGAIN_RE = re.compile(r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*s", re.IGNORECASE)
 
 
 def redact_secrets(text: object, extra_secrets: tuple[str, ...] = ()) -> str:
@@ -120,6 +122,8 @@ class LLMConfig:
     timeout_s: float = 30.0
     max_retries: int = 2
     base_backoff_s: float = 1.0
+    max_wait_s: float = 30.0
+    tpm_limit: int | None = None
     openai_url: str = OPENAI_URL
     is_dev_endpoint: bool = False
 
@@ -161,9 +165,81 @@ def _parse_retry_after(value: str | None) -> float | None:
         return None
     s = value.strip()
     try:
-        return max(0.0, min(60.0, float(s)))
+        return max(0.0, min(90.0, float(s)))
     except ValueError:
         return None
+
+
+def _parse_retry_wait_from_detail(detail: str) -> float | None:
+    match = _TRY_AGAIN_RE.search(detail or "")
+    if not match:
+        return None
+    try:
+        return max(0.0, min(90.0, float(match.group(1))))
+    except ValueError:
+        return None
+
+
+class InputTokenPacer:
+    """Thread-safe 60-second sliding-window pacer for CODER_TPM_LIMIT."""
+
+    def __init__(self, tpm_limit: int, window_s: float = 60.0) -> None:
+        self._lock = threading.Lock()
+        self.tpm_limit = max(1, int(tpm_limit))
+        self.window_s = float(window_s)
+        self._seq = 0
+        self._id_to_tokens: dict[int, tuple[float, int]] = {}
+
+    def _used_locked(self, now: float) -> int:
+        cutoff = now - self.window_s
+        expired = [eid for eid, (ts, _tok) in self._id_to_tokens.items() if ts <= cutoff]
+        for eid in expired:
+            self._id_to_tokens.pop(eid, None)
+        return sum(tok for _ts, tok in self._id_to_tokens.values())
+
+    def acquire(self, est_tokens: int) -> int:
+        """Wait until est_tokens fits in the sliding 60s window; return reservation id."""
+        need = max(1, min(int(est_tokens), self.tpm_limit))
+        logged_wait = False
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                used = self._used_locked(now)
+                if used + need <= self.tpm_limit:
+                    self._seq += 1
+                    eid = self._seq
+                    self._id_to_tokens[eid] = (now, need)
+                    return eid
+                # Earliest timestamp that frees enough tokens.
+                need_to_free = used + need - self.tpm_limit
+                freed = 0
+                wake_ts = now + 1.0
+                for ts, tok in sorted(self._id_to_tokens.values(), key=lambda x: x[0]):
+                    freed += tok
+                    wake_ts = ts + self.window_s + 0.1
+                    if freed >= need_to_free:
+                        break
+                sleep_s = max(0.2, min(wake_ts - now, 60.5))
+            if not logged_wait:
+                logged_wait = True
+                print(
+                    f"TPM limit ({self.tpm_limit}/min): pacing, sleeping {sleep_s:.1f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            time.sleep(sleep_s)
+
+    def adjust(self, reservation_id: int, actual_tokens: int) -> None:
+        """Replace estimated reservation with actual prompt_tokens reported by server."""
+        with self._lock:
+            entry = self._id_to_tokens.get(reservation_id)
+            if entry is not None:
+                self._id_to_tokens[reservation_id] = (entry[0], max(0, int(actual_tokens)))
+
+    def release(self, reservation_id: int) -> None:
+        """Release reservation on uncounted request failure (e.g. HTTP 429)."""
+        with self._lock:
+            self._id_to_tokens.pop(reservation_id, None)
 
 
 def load_config_from_env() -> LLMConfig | None:
@@ -186,7 +262,10 @@ def load_config_from_env() -> LLMConfig | None:
         return None
 
     timeout_s = _env_float("LLM_TIMEOUT_S", 30.0)
-    max_retries = _env_int("LLM_MAX_RETRIES", 2)
+    raw_tpm = os.environ.get("CODER_TPM_LIMIT", "").strip()
+    tpm_limit = int(raw_tpm) if raw_tpm else None
+    if tpm_limit is not None and tpm_limit <= 0:
+        tpm_limit = None
 
     if provider == "openai":
         raw_base_url = os.environ.get("OPENAI_BASE_URL", "").strip()
@@ -195,11 +274,15 @@ def load_config_from_env() -> LLMConfig | None:
             openai_url = _normalize_openai_url(raw_base_url)
             default_in_price = 0.0
             default_out_price = 0.0
+            default_retries = 6
+            default_max_wait_s = 90.0
             print("DEV MODE: non-OpenAI endpoint, not for submission", file=sys.stderr, flush=True)
         else:
             openai_url = OPENAI_URL
             default_in_price = DEFAULT_OPENAI_INPUT_PRICE_PER_M
             default_out_price = DEFAULT_OPENAI_OUTPUT_PRICE_PER_M
+            default_retries = 2
+            default_max_wait_s = 30.0
 
         base_model = os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip() or DEFAULT_OPENAI_MODEL
         return LLMConfig(
@@ -210,7 +293,9 @@ def load_config_from_env() -> LLMConfig | None:
             input_price_per_m=_env_float("OPENAI_INPUT_PRICE_PER_M", default_in_price),
             output_price_per_m=_env_float("OPENAI_OUTPUT_PRICE_PER_M", default_out_price),
             timeout_s=timeout_s,
-            max_retries=max_retries,
+            max_retries=_env_int("LLM_MAX_RETRIES", default_retries),
+            max_wait_s=_env_float("LLM_MAX_WAIT_S", default_max_wait_s),
+            tpm_limit=tpm_limit,
             openai_url=openai_url,
             is_dev_endpoint=is_dev,
         )
@@ -224,7 +309,9 @@ def load_config_from_env() -> LLMConfig | None:
         input_price_per_m=_env_float("ANTHROPIC_INPUT_PRICE_PER_M", DEFAULT_ANTHROPIC_INPUT_PRICE_PER_M),
         output_price_per_m=_env_float("ANTHROPIC_OUTPUT_PRICE_PER_M", DEFAULT_ANTHROPIC_OUTPUT_PRICE_PER_M),
         timeout_s=timeout_s,
-        max_retries=max_retries,
+        max_retries=_env_int("LLM_MAX_RETRIES", 2),
+        max_wait_s=_env_float("LLM_MAX_WAIT_S", 30.0),
+        tpm_limit=tpm_limit,
     )
 
 
@@ -252,6 +339,7 @@ class HTTPSLLMClient:
         self.budget = budget
         # urllib.request.ProxyHandler() automatically reads HTTP_PROXY / HTTPS_PROXY / NO_PROXY.
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler())
+        self._pacer = InputTokenPacer(config.tpm_limit) if config.tpm_limit else None
 
     def _model_for_role(self, role: str) -> str:
         return self.config.select_model if role == "select" else self.config.extract_model
@@ -350,8 +438,8 @@ class HTTPSLLMClient:
         json_mode: bool = True,
     ) -> LLMResponse:
         model = self._model_for_role(role)
-        # Rough conservative pre-call estimate (~4 chars/token) to guard before sending.
-        est_in_tokens = max(50, (len(system_prompt) + len(user_prompt)) // 4)
+        # Slightly conservative estimate (~3.6 chars/token) for budget guard and TPM pacing.
+        est_in_tokens = max(50, int((len(system_prompt) + len(user_prompt)) / 3.6))
         est_cost = compute_cost_usd(
             est_in_tokens,
             max_tokens // 2,
@@ -361,13 +449,18 @@ class HTTPSLLMClient:
 
         last_err: Exception | None = None
         attempts = max(1, self.config.max_retries + 1)
+        waited_s = 0.0
+        max_wait_s = max(0.0, self.config.max_wait_s)
         for attempt in range(attempts):
             self.budget.ensure_can_call(est_cost)
+            res_id = self._pacer.acquire(est_in_tokens) if self._pacer is not None else None
             req = self._build_request(model, system_prompt, user_prompt, max_tokens, json_mode)
             try:
                 with self._opener.open(req, timeout=self.config.timeout_s) as resp:
                     body = resp.read()
                 parsed = self._parse_response(body, model)
+                if self._pacer is not None and res_id is not None:
+                    self._pacer.adjust(res_id, parsed.input_tokens)
                 self.budget.record_usage(
                     parsed.input_tokens,
                     parsed.output_tokens,
@@ -376,6 +469,8 @@ class HTTPSLLMClient:
                 )
                 return parsed
             except urllib.error.HTTPError as exc:
+                if self._pacer is not None and res_id is not None:
+                    self._pacer.release(res_id)
                 retryable = exc.code in RETRYABLE_HTTP_CODES
                 detail = _extract_http_error_detail(exc, self.config.api_key)
                 msg = f"{self.config.provider} HTTP {exc.code} ({exc.reason})"
@@ -390,18 +485,31 @@ class HTTPSLLMClient:
                 if not retryable or attempt == attempts - 1:
                     raise last_err from None
                 retry_after = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
+                if retry_after is None and exc.code == 429:
+                    retry_after = _parse_retry_wait_from_detail(detail)
                 if retry_after is not None:
-                    sleep_s = retry_after
+                    sleep_s = retry_after + (0.5 if exc.code == 429 else 0.0)
                 else:
                     sleep_s = min(60.0, self.config.base_backoff_s * (2 ** attempt) + random.uniform(0.0, 0.3))
+                if exc.code == 429:
+                    remaining_wait = max_wait_s - waited_s
+                    if max_wait_s > 0.0 and remaining_wait <= 0.0:
+                        raise last_err from None
+                    if max_wait_s > 0.0 and sleep_s > remaining_wait:
+                        raise last_err from None
+                    print(f"HTTP 429, sleeping {sleep_s:.1f}s", file=sys.stderr, flush=True)
+                waited_s += sleep_s
                 time.sleep(sleep_s)
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                if self._pacer is not None and res_id is not None:
+                    self._pacer.release(res_id)
                 is_to = isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
                 msg = redact_secrets(f"{self.config.provider} {type(exc).__name__}: {exc}", (self.config.api_key,))
                 last_err = LLMError(msg, retryable=True, is_timeout=is_to)
                 if attempt == attempts - 1:
                     raise last_err from None
                 sleep_s = min(15.0, self.config.base_backoff_s * (2 ** attempt) + random.uniform(0.0, 0.3))
+                waited_s += sleep_s
                 time.sleep(sleep_s)
 
         raise LLMError(redact_secrets(f"{self.config.provider} request failed: {last_err}", (self.config.api_key,)), retryable=True)

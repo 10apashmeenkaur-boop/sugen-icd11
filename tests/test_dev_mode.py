@@ -92,7 +92,7 @@ def test_openai_base_url_default_vs_dev_mode(monkeypatch: pytest.MonkeyPatch, ca
 
 def test_retry_after_float_and_429_on_custom_base_url(monkeypatch: pytest.MonkeyPatch):
     assert _parse_retry_after("2.5") == pytest.approx(2.5)
-    assert _parse_retry_after("120") == pytest.approx(60.0)
+    assert _parse_retry_after("120") == pytest.approx(90.0)
     assert _parse_retry_after("not-a-number") is None
 
     slept: list[float] = []
@@ -143,7 +143,7 @@ def test_retry_after_float_and_429_on_custom_base_url(monkeypatch: pytest.Monkey
         "https://api.groq.com/openai/v1/chat/completions",
         "https://api.groq.com/openai/v1/chat/completions",
     ]
-    assert slept == [pytest.approx(1.75)]
+    assert slept == [pytest.approx(2.25)]  # 1.75 + 0.5s safety cushion
     assert resp.cost_usd == 0.0
 
 

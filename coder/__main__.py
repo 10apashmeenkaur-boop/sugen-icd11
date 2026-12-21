@@ -363,6 +363,25 @@ def _read_unique_records(input_path: Path, limit: int | None = None) -> list[tup
     return records
 
 
+def _load_existing_ids(output_path: Path) -> set[str]:
+    """Read already-written prediction IDs from output_path (ignoring bad/blank tail lines)."""
+    seen: set[str] = set()
+    if not output_path.is_file():
+        return seen
+    with output_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and obj.get("id") is not None:
+                seen.add(json.dumps(obj["id"], sort_keys=True, ensure_ascii=False))
+    return seen
+
+
 def run_coder(
     input_path: Path,
     output_path: Path,
@@ -374,8 +393,31 @@ def run_coder(
     use_env_client: bool = False,
     limit: int | None = None,
     debug_dir: Path | None = None,
+    resume: bool = False,
+    force: bool = False,
 ) -> int:
-    """Stream predictions for every unique input id, flushing each line immediately."""
+    """Stream predictions for every unique input id, flushing each line immediately.
+
+    Refuses to overwrite an existing non-empty output file unless resume=True
+    (appends missing ids) or force=True (overwrites).
+    """
+    output_exists_nonempty = output_path.is_file() and output_path.stat().st_size > 0
+    if output_exists_nonempty and not resume and not force:
+        raise FileExistsError(
+            f"Refusing to overwrite existing non-empty output file: {output_path}. "
+            "Pass --resume to append remaining ids or --force to overwrite."
+        )
+
+    existing_ids = _load_existing_ids(output_path) if resume else set()
+    all_records = _read_unique_records(input_path, limit=limit)
+    total_target = len(all_records)
+    records = [
+        (note_id, text)
+        for note_id, text in all_records
+        if json.dumps(note_id, sort_keys=True, ensure_ascii=False) not in existing_ids
+    ]
+    already_done = total_target - len(records)
+
     fallback_code = load_fallback_leaf_code(mms_path)
     get_index(index_path=index_path)
 
@@ -391,12 +433,9 @@ def run_coder(
     workers = concurrency if concurrency is not None else int(os.environ.get("CODER_CONCURRENCY", str(DEFAULT_CONCURRENCY)))
     workers = max(1, workers)
 
-    if limit is not None and limit < 0:
-        limit = 0
-
     output_path.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    seen_ids: set[str] = set()
+    file_mode = "a" if resume and output_exists_nonempty else "w"
     reason_counts: dict[str, int] = {
         "no_key": 0,
         "llm_error": 0,
@@ -407,83 +446,66 @@ def run_coder(
     }
     first_error: str | None = None
 
-    def _record_debug(dbg: dict[str, Any]) -> None:
+    def _record_and_log(note_id: object, dbg: dict[str, Any]) -> None:
         nonlocal first_error
         reason = dbg.get("fallback_reason")
         if reason:
-            if reason == "wall_clock":
-                reason = "timeout"
-            if reason in reason_counts:
-                reason_counts[reason] += 1
+            count_key = "timeout" if reason == "wall_clock" else reason
+            if count_key in reason_counts:
+                reason_counts[count_key] += 1
         err = dbg.get("error") or dbg.get("extract_error")
         if err and first_error is None:
             first_error = redact_secrets(err)
         if debug_dir is not None:
             _write_debug_record(debug_dir, dbg)
+        status = f"fallback: {reason}" if reason else "ok"
+        print(f"[{already_done + written + 1}/{total_target}] {note_id} {status}", file=sys.stderr, flush=True)
 
-    with output_path.open("w", encoding="utf-8", newline="\n") as out_fh:
+    if resume and already_done > 0:
+        print(
+            f"resuming {output_path}: skipping {already_done} already-written ids, {len(records)} remaining",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    with output_path.open(file_mode, encoding="utf-8", newline="\n") as out_fh:
         if client is None or workers == 1:
-            with input_path.open("r", encoding="utf-8", errors="replace") as in_fh:
-                for line_no, raw_line in enumerate(in_fh, 1):
-                    if limit is not None and written >= limit:
-                        break
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except json.JSONDecodeError as exc:
-                        print(f"warning: skipping malformed JSON at {input_path}:{line_no}: {exc}", file=sys.stderr)
-                        continue
-                    if not isinstance(record, dict):
-                        print(f"warning: skipping non-object JSON at {input_path}:{line_no}", file=sys.stderr)
-                        continue
-                    note_id = record.get("id")
-                    if note_id is None:
-                        print(f"warning: skipping line without id at {input_path}:{line_no}", file=sys.stderr)
-                        continue
-                    id_key = json.dumps(note_id, sort_keys=True, ensure_ascii=False)
-                    if id_key in seen_ids:
-                        print(f"warning: skipping duplicate id {note_id!r} at {input_path}:{line_no}", file=sys.stderr)
-                        continue
-                    seen_ids.add(id_key)
-
-                    try:
-                        codes, debug_info = _code_note_with_debug(
-                            note_id=note_id,
-                            text=record.get("text"),
-                            mms_path=mms_path,
-                            index_path=index_path,
-                            fallback_code=fallback_code,
-                            client=client,
-                            budget=budget,
-                        )
-                    except Exception as exc:  # pragma: no cover - defensive runtime guard
-                        err_text = redact_secrets(f"{type(exc).__name__}: {exc}")
-                        print(f"warning: coding failed for {note_id!r}: {err_text}", file=sys.stderr)
-                        codes = [fallback_code]
-                        debug_info = {
-                            "id": note_id,
-                            "extracted": None,
-                            "retrieval_query": "",
-                            "candidates": [],
-                            "selected_raw": None,
-                            "final_codes": codes,
-                            "used_fallback": True,
-                            "fallback_reason": "exception",
-                            "error": err_text,
-                            "extract_error": None,
-                            "calls": 0,
-                            "input_tokens": 0,
-                            "output_tokens": 0,
-                            "cost_usd": 0.0,
-                        }
-                    _record_debug(debug_info)
-                    out_fh.write(json.dumps({"id": note_id, "codes": codes}, ensure_ascii=False) + "\n")
-                    out_fh.flush()
-                    written += 1
+            for note_id, text in records:
+                try:
+                    codes, debug_info = _code_note_with_debug(
+                        note_id=note_id,
+                        text=text,
+                        mms_path=mms_path,
+                        index_path=index_path,
+                        fallback_code=fallback_code,
+                        client=client,
+                        budget=budget,
+                    )
+                except Exception as exc:  # pragma: no cover - defensive runtime guard
+                    err_text = redact_secrets(f"{type(exc).__name__}: {exc}")
+                    print(f"warning: coding failed for {note_id!r}: {err_text}", file=sys.stderr)
+                    codes = [fallback_code]
+                    debug_info = {
+                        "id": note_id,
+                        "extracted": None,
+                        "retrieval_query": "",
+                        "candidates": [],
+                        "selected_raw": None,
+                        "final_codes": codes,
+                        "used_fallback": True,
+                        "fallback_reason": "exception",
+                        "error": err_text,
+                        "extract_error": None,
+                        "calls": 0,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cost_usd": 0.0,
+                    }
+                _record_and_log(note_id, debug_info)
+                out_fh.write(json.dumps({"id": note_id, "codes": codes}, ensure_ascii=False) + "\n")
+                out_fh.flush()
+                written += 1
         else:
-            records = _read_unique_records(input_path, limit=limit)
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 future_to_id = {
                     pool.submit(
@@ -522,13 +544,14 @@ def run_coder(
                             "output_tokens": 0,
                             "cost_usd": 0.0,
                         }
-                    _record_debug(debug_info)
+                    _record_and_log(note_id, debug_info)
                     out_fh.write(json.dumps({"id": note_id, "codes": codes}, ensure_ascii=False) + "\n")
                     out_fh.flush()
                     written += 1
 
     summary = budget.summary()
     summary["notes_written"] = written
+    summary["notes_skipped_resume"] = already_done
     summary["concurrency"] = workers
     summary["fallback_reasons"] = reason_counts
     summary["first_error"] = first_error
@@ -611,20 +634,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--limit", type=int, default=None, help="Process only the first N unique notes")
     parser.add_argument("--debug-dir", type=Path, default=None, help="Write per-note debug JSON files here")
+    parser.add_argument("--resume", action="store_true", help="Skip ids already in output_path and append remaining notes")
+    parser.add_argument("--force", action="store_true", help="Overwrite output_path if it already exists and is non-empty")
     args = parser.parse_args(argv)
     if args.check_llm:
         return run_check_llm()
     if args.input_path is None or args.output_path is None:
         parser.error("input_path and output_path are required unless --check-llm is given")
-    count = run_coder(
-        args.input_path,
-        args.output_path,
-        mms_path=args.mms,
-        index_path=args.index,
-        use_env_client=True,
-        limit=args.limit,
-        debug_dir=args.debug_dir,
-    )
+    try:
+        count = run_coder(
+            args.input_path,
+            args.output_path,
+            mms_path=args.mms,
+            index_path=args.index,
+            use_env_client=True,
+            limit=args.limit,
+            debug_dir=args.debug_dir,
+            resume=args.resume,
+            force=args.force,
+        )
+    except FileExistsError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     print(f"wrote {count} predictions to {args.output_path}", file=sys.stderr)
     return 0
 
