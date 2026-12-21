@@ -136,3 +136,11 @@ considered, evidence, and what to revisit.
 - **Options considered:** (a) Leave default overwrite mode and short 429 retries; (b) add safe resume, progress logs, wait budget, and optional TPM pacing without changing submission defaults.
 - **Evidence:** On the first partial Groq `qwen/qwen3.8-27b` run (`debug/dev_60/`), 17/18 completed notes hit top-1 (18/18 top-3, 0 retrieval misses), and all 4 fallbacks were Groq's `7,000 ITPM` HTTP 429 (`"Please try again in 22.7s"`), sleeping silently. Re-running accidentally overwrote the 18 completed lines.
 - **Revisit:** Re-run all 60 dev notes with `--resume`, `CODER_CONCURRENCY=1`, and `CODER_TPM_LIMIT=6500` (or switch to OpenAI `gpt-4.1-nano`) to collect full 60-note baseline stats.
+
+## D16 — Add `--redo-fallbacks` for targeted retry of fallback or null-extract notes
+- **Date/Time:** 2026-12-21T17:44+05:30
+- **Commit:** `feat(cli): add --redo-fallbacks with backup copy and summary`
+- **Decision:** Add `--redo-fallbacks` to `coder/__main__.py`. Given an existing output file and `--debug-dir`, find all IDs whose debug JSON has `used_fallback=true` or `extracted=null`, write `<output>.bak` via `shutil.copy2`, atomically remove only those IDs from the output file, re-run only those IDs through the normal LLM path (appending and updating debug JSONs), print per-note progress, and emit `redo-fallbacks summary: redone=..., still_fallback=...` (with reason breakdown).
+- **Options considered:** (a) Re-run all 60 notes with `--force` (slow on rate-limited free tiers); (b) targeted `--redo-fallbacks` that backs up first and preserves all good predictions verbatim.
+- **Evidence:** Avoids re-spending 20+ minutes/tokens on notes that already succeeded while safely keeping a `.bak` rollback copy. No-op when zero fallback IDs exist (does not touch the output file or create `.bak`).
+- **Revisit:** Use after the current `dev_60` run finishes to cleanly retry only any remaining 429/fallback notes before Phase 4 analysis.

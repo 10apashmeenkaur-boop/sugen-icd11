@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -382,6 +383,51 @@ def _load_existing_ids(output_path: Path) -> set[str]:
     return seen
 
 
+def _id_key(note_id: object) -> str:
+    return json.dumps(note_id, sort_keys=True, ensure_ascii=False)
+
+
+def _find_fallback_ids(debug_dir: Path) -> set[str]:
+    """Return canonical id keys whose debug JSON has used_fallback=True or extracted=None."""
+    redo: set[str] = set()
+    for p in sorted(debug_dir.glob("*.json")):
+        if p.name == "_run_summary.json":
+            continue
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(obj, dict) or obj.get("id") is None:
+            continue
+        if obj.get("used_fallback") is True or obj.get("extracted") is None:
+            redo.add(_id_key(obj["id"]))
+    return redo
+
+
+def _strip_ids_from_jsonl(output_path: Path, drop_keys: set[str]) -> int:
+    """Atomically remove lines whose id is in drop_keys from output_path."""
+    kept: list[str] = []
+    removed = 0
+    with output_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                kept.append(raw_line if raw_line.endswith("\n") else raw_line + "\n")
+                continue
+            if isinstance(obj, dict) and obj.get("id") is not None and _id_key(obj["id"]) in drop_keys:
+                removed += 1
+                continue
+            kept.append(raw_line if raw_line.endswith("\n") else raw_line + "\n")
+    tmp_path = output_path.with_name(output_path.name + ".tmp")
+    tmp_path.write_text("".join(kept), encoding="utf-8", newline="\n")
+    tmp_path.replace(output_path)
+    return removed
+
+
 def run_coder(
     input_path: Path,
     output_path: Path,
@@ -395,28 +441,57 @@ def run_coder(
     debug_dir: Path | None = None,
     resume: bool = False,
     force: bool = False,
+    redo_fallbacks: bool = False,
 ) -> int:
     """Stream predictions for every unique input id, flushing each line immediately.
 
     Refuses to overwrite an existing non-empty output file unless resume=True
-    (appends missing ids) or force=True (overwrites).
+    (appends missing ids), redo_fallbacks=True (backs up, removes fallback ids
+    from debug_dir, and re-runs them), or force=True (overwrites).
     """
+    if redo_fallbacks:
+        if debug_dir is None or not debug_dir.is_dir():
+            raise ValueError("--redo-fallbacks requires an existing --debug-dir")
+        if not output_path.is_file():
+            raise FileNotFoundError(f"--redo-fallbacks requires an existing output file: {output_path}")
+
     output_exists_nonempty = output_path.is_file() and output_path.stat().st_size > 0
-    if output_exists_nonempty and not resume and not force:
+    if output_exists_nonempty and not resume and not force and not redo_fallbacks:
         raise FileExistsError(
             f"Refusing to overwrite existing non-empty output file: {output_path}. "
             "Pass --resume to append remaining ids or --force to overwrite."
         )
 
-    existing_ids = _load_existing_ids(output_path) if resume else set()
     all_records = _read_unique_records(input_path, limit=limit)
-    total_target = len(all_records)
-    records = [
-        (note_id, text)
-        for note_id, text in all_records
-        if json.dumps(note_id, sort_keys=True, ensure_ascii=False) not in existing_ids
-    ]
-    already_done = total_target - len(records)
+    already_done = 0
+
+    if redo_fallbacks:
+        assert debug_dir is not None
+        redo_ids = _find_fallback_ids(debug_dir)
+        records = [(note_id, text) for note_id, text in all_records if _id_key(note_id) in redo_ids]
+        total_target = len(records)
+        if not records:
+            print("redo-fallbacks summary: redone=0, still_fallback=0", file=sys.stderr, flush=True)
+            return 0
+        bak_path = output_path.with_name(output_path.name + ".bak")
+        shutil.copy2(output_path, bak_path)
+        removed = _strip_ids_from_jsonl(output_path, {_id_key(note_id) for note_id, _text in records})
+        print(
+            f"redo-fallbacks: backup={bak_path}, removed={removed} lines, re-running {len(records)} ids",
+            file=sys.stderr,
+            flush=True,
+        )
+        file_mode = "a"
+    else:
+        existing_ids = _load_existing_ids(output_path) if resume else set()
+        total_target = len(all_records)
+        records = [
+            (note_id, text)
+            for note_id, text in all_records
+            if _id_key(note_id) not in existing_ids
+        ]
+        already_done = total_target - len(records)
+        file_mode = "a" if resume and output_exists_nonempty else "w"
 
     fallback_code = load_fallback_leaf_code(mms_path)
     get_index(index_path=index_path)
@@ -435,7 +510,7 @@ def run_coder(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    file_mode = "a" if resume and output_exists_nonempty else "w"
+    still_fallback = 0
     reason_counts: dict[str, int] = {
         "no_key": 0,
         "llm_error": 0,
@@ -447,9 +522,10 @@ def run_coder(
     first_error: str | None = None
 
     def _record_and_log(note_id: object, dbg: dict[str, Any]) -> None:
-        nonlocal first_error
+        nonlocal first_error, still_fallback
         reason = dbg.get("fallback_reason")
         if reason:
+            still_fallback += 1
             count_key = "timeout" if reason == "wall_clock" else reason
             if count_key in reason_counts:
                 reason_counts[count_key] += 1
@@ -579,6 +655,14 @@ def run_coder(
             f"elapsed={summary['elapsed_s']:.1f}s stopped={summary['stopped_reason']}",
             file=sys.stderr,
         )
+    if redo_fallbacks:
+        nonzero = ", ".join(f"{k}={v}" for k, v in reason_counts.items() if v > 0)
+        suffix = f" ({nonzero})" if nonzero else ""
+        print(
+            f"redo-fallbacks summary: redone={written}, still_fallback={still_fallback}{suffix}",
+            file=sys.stderr,
+            flush=True,
+        )
     if any(reason_counts.values()) or first_error:
         extra = f", bad_json={reason_counts['bad_json']}" if reason_counts["bad_json"] else ""
         print(
@@ -636,6 +720,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--debug-dir", type=Path, default=None, help="Write per-note debug JSON files here")
     parser.add_argument("--resume", action="store_true", help="Skip ids already in output_path and append remaining notes")
     parser.add_argument("--force", action="store_true", help="Overwrite output_path if it already exists and is non-empty")
+    parser.add_argument(
+        "--redo-fallbacks",
+        action="store_true",
+        help="Back up output_path, remove fallback/null-extract ids from --debug-dir, and re-run them",
+    )
     args = parser.parse_args(argv)
     if args.check_llm:
         return run_check_llm()
@@ -652,8 +741,9 @@ def main(argv: list[str] | None = None) -> int:
             debug_dir=args.debug_dir,
             resume=args.resume,
             force=args.force,
+            redo_fallbacks=args.redo_fallbacks,
         )
-    except FileExistsError as exc:
+    except (FileExistsError, FileNotFoundError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"wrote {count} predictions to {args.output_path}", file=sys.stderr)
